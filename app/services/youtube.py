@@ -14,6 +14,7 @@ from urllib.parse import urlunparse
 from typing import NamedTuple
 
 from youtube_transcript_api import (
+    FetchedTranscript,
     YouTubeTranscriptApi,
     NoTranscriptFound,
     TranscriptsDisabled,
@@ -24,10 +25,12 @@ from youtube_transcript_api import (
 from app.models.schemas import SummaryResponse
 from app.core import quota_tracker
 from app.core.constants import (
+    CONNECT_TIMEOUT_SECONDS,
     ERROR_CODE_TO_MESSAGE,
     ERROR_INTERNAL,
     ERROR_INVALID_URL,
     ERROR_METADATA_FAILED,
+    ERROR_NETWORK_ERROR,
     ERROR_RATE_LIMITED,
     ERROR_TRANSCRIPT_DISABLED,
     ERROR_TRANSCRIPT_NOT_FOUND,
@@ -37,18 +40,17 @@ from app.core.constants import (
     MSG_INVALID_URL,
     MSG_METADATA_FAILED,
     MSG_SUCCESS,
-    MSG_VIDEO_NOT_FOUND,
     OEMBED_TIMEOUT_SECONDS,
     OEMBED_URL_TEMPLATE,
     QUOTA_COST_CHANNELS_LIST,
     QUOTA_COST_VIDEOS_LIST,
-    TRANSCRIPT_LANGUAGES,
+    READ_TIMEOUT_SECONDS,
+    REQUEST_DEADLINE_SECONDS,
+    SUMMARY_META_MAX_RETRIES,
     YOUTUBE_API_V3_CHANNELS_PART,
     YOUTUBE_API_V3_CHANNELS_URL,
-    YOUTUBE_API_V3_MAX_RETRIES,
     YOUTUBE_API_V3_RETRY_BASE_DELAY,
     YOUTUBE_API_V3_RETRY_STATUS_CODES,
-    YOUTUBE_API_V3_TIMEOUT,
     YOUTUBE_API_V3_VIDEOS_PART,
     YOUTUBE_API_V3_VIDEOS_URL,
     YOUTUBE_CATEGORY_MAP,
@@ -62,6 +64,76 @@ logger = logging.getLogger(__name__)
 _YT_REASON_QUOTA_EXCEEDED = "quotaExceeded"
 _YT_REASON_FORBIDDEN = "forbidden"
 _YT_REASON_ACCESS_NOT_CONFIGURED = "accessNotConfigured"
+
+
+class _Deadline:
+    """1リクエストがYouTubeとの通信に使ってよい時間の締め切り。
+
+    責務:
+        「あと何秒使えるか」に答えるだけ。通信そのものは行わない。
+
+    限界:
+        DNSの名前解決（getaddrinfo）は途中で割り込めないため、この締め切りでは打ち切れない。
+        glibcの上限は timeout:5 × attempts:2 = 10秒。締め切り後に新規通信は開始しないので、
+        超過は「締め切り直前に始まった最後の1通信ぶん」に限られ、APIの応答時間は通常の障害
+        パターンなら最大約44秒に収まる（読取タイムアウトの性質上ハード上限ではない）。
+        n8n側はこれより十分長い90秒待つ。
+    """
+
+    def __init__(self, budget_seconds: float) -> None:
+        self._expires_at = time.monotonic() + budget_seconds
+
+    def remaining(self) -> float:
+        return self._expires_at - time.monotonic()
+
+    def expired(self) -> bool:
+        return self.remaining() <= 0
+
+    def timeout_tuple(self, read_cap: float = READ_TIMEOUT_SECONDS) -> tuple[float, float]:
+        """このリクエストが今すぐ使ってよい (接続, 読取) の timeout。
+
+        規約:
+            - 接続・読取の両方を残り時間以下にする（片方だけだと超過しうる）。
+            - 残り時間が 0 以下なら通信させず requests.Timeout を投げる
+              （0 以下を requests に渡すと無制限待ちになる事故を、そもそも通信しないことで防ぐ）。
+            - read_cap は読取上限。既定は READ_TIMEOUT_SECONDS。oEmbed は OEMBED_TIMEOUT_SECONDS を渡す。
+
+        全経路（メタデータAPI・oEmbed・字幕）がこの1関数を使い、timeout の作り方を一本化する。
+        """
+        remaining = self.remaining()
+        if remaining <= 0:
+            raise requests.exceptions.Timeout("リクエスト全体の締め切りを超過しました")
+        return (min(CONNECT_TIMEOUT_SECONDS, remaining), min(read_cap, remaining))
+
+
+class _TimeoutSession(requests.Session):
+    """通信ごとに、締め切りの残り時間から timeout を計算し直す Session。
+
+    なぜ必要か:
+        youtube-transcript-api は self._http_client.get(url) / .post(url) を timeout 無しで呼ぶ。
+        素の Session を渡すと無制限に待つ（2026-07-09 のDNS障害で長時間待った原因）。
+
+    なぜ通信ごとに判定・計算し直すのか:
+        1本の字幕取得は3通信（list() が2通信 ＋ fetch() が1通信）で、list() の内部だけでも
+        2通信が連続する。生成時に一度だけ timeout を決めて使い回すと、1本目で締め切りが
+        切れても2本目が始まってしまう。request() のたびに timeout_tuple() を呼ぶことで
+        「締め切り後に新規通信を開始しない」をライブラリ内部の全通信に一律で効かせる。
+
+    なぜ setdefault ではなく上書きか:
+        setdefault だと、将来のライブラリが自前で timeout を渡した場合に上書きされず、
+        締め切りを超える通信を許してしまう。締め切りを「契約」として必ず効かせる。
+    """
+
+    def __init__(self, deadline: "_Deadline") -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def request(self, *args, **kwargs):
+        # timeout_tuple() は期限切れなら requests.Timeout を投げる。これは
+        # get_summary_data の except requests.exceptions.RequestException で捕まり
+        # ERROR_NETWORK_ERROR になる（ライブラリはこの例外を飲み込まない）。
+        kwargs["timeout"] = self._deadline.timeout_tuple()
+        return super().request(*args, **kwargs)
 
 
 class ApiCallResult(NamedTuple):
@@ -107,13 +179,22 @@ def _classify_api_error(status_code: int, error_body: dict | None) -> str:
     return ERROR_INTERNAL
 
 
-def _call_youtube_api_with_retry(url: str, params: dict) -> ApiCallResult:
-    """YouTube Data API をリトライ付きで呼び出す。"""
-    for attempt in range(YOUTUBE_API_V3_MAX_RETRIES + 1):
+def _call_youtube_api_with_retry(url: str, params: dict, deadline: _Deadline) -> ApiCallResult:
+    """YouTube Data API をリトライ付きで呼び出す。
+
+    締め切り (deadline) を各試行の直前に確認し、切れていれば通信せず retryable failure として
+    打ち切る。通信の timeout も締め切りの残り時間から作るため、リクエスト全体の時間が保証される。
+    リトライ回数は /summary 専用の SUMMARY_META_MAX_RETRIES を使う（/search とは分離）。
+    """
+    for attempt in range(SUMMARY_META_MAX_RETRIES + 1):
+        if deadline.expired():
+            logger.warning("締め切り超過のため YouTube API 呼び出しを打ち切ります")
+            return ApiCallResult(data=None, error_code=None, is_retryable_failure=True)
+
         try:
-            response = requests.get(url, params=params, timeout=YOUTUBE_API_V3_TIMEOUT)
+            response = requests.get(url, params=params, timeout=deadline.timeout_tuple())
         except requests.exceptions.RequestException:
-            if attempt >= YOUTUBE_API_V3_MAX_RETRIES:
+            if attempt >= SUMMARY_META_MAX_RETRIES:
                 logger.warning("YouTube API request failed after retry exhaustion due to network error.")
                 return ApiCallResult(data=None, error_code=None, is_retryable_failure=True)
 
@@ -130,7 +211,7 @@ def _call_youtube_api_with_retry(url: str, params: dict) -> ApiCallResult:
                 return ApiCallResult(data=None, error_code=ERROR_INTERNAL, is_retryable_failure=False)
 
         if response.status_code in YOUTUBE_API_V3_RETRY_STATUS_CODES:
-            if attempt >= YOUTUBE_API_V3_MAX_RETRIES:
+            if attempt >= SUMMARY_META_MAX_RETRIES:
                 logger.warning(
                     "YouTube API retryable error persisted after retries. status_code=%s",
                     response.status_code,
@@ -272,7 +353,7 @@ def _build_metadata_from_youtube_api(video_data: dict, channel_data: dict | None
     }
 
 
-def _fetch_metadata_youtube_api(video_id: str) -> FetchMetadataResult:
+def _fetch_metadata_youtube_api(video_id: str, deadline: _Deadline) -> FetchMetadataResult:
     """YouTube Data API v3 からメタデータを取得する。"""
     youtube_api_key = os.getenv("YOUTUBE_API_KEY")
     if not youtube_api_key:
@@ -286,6 +367,7 @@ def _fetch_metadata_youtube_api(video_id: str) -> FetchMetadataResult:
             "id": video_id,
             "key": youtube_api_key,
         },
+        deadline,
     )
 
     if videos_result.error_code:
@@ -313,6 +395,7 @@ def _fetch_metadata_youtube_api(video_id: str) -> FetchMetadataResult:
                 "id": channel_id,
                 "key": youtube_api_key,
             },
+            deadline,
         )
         if channels_result.data:
             # channels.list 成功 → quota 計上
@@ -331,25 +414,98 @@ def _resolve_error_message(error_code: str) -> str:
     return ERROR_CODE_TO_MESSAGE.get(error_code, MSG_INTERNAL_ERROR)
 
 
+# YouTubeの動画URLから11桁の動画IDを取り出す。
+# 対応形式: youtu.be / watch?v= / embed / v / e / shorts / live
+# 変更理由: YouTubeがURL形式を追加したとき。変更はここだけで完結する。
+_VIDEO_ID_IN_URL = re.compile(
+    r"(?:https?://)?(?:www\.)?"
+    r"(?:youtube\.com/(?:shorts/|live/|embed/|v/|e/|\S*?[?&]v=)"
+    r"|youtu\.be/)"
+    r"([a-zA-Z0-9_-]{11})"
+    r"(?=$|[?&#])"   # 動画IDの直後は 終端 か クエリ/フラグメント区切り(? & #) でなければならない
+)
+
+
 def _extract_video_id(url: str) -> str | None:
+    """YouTubeの動画URLから動画IDを取り出す。YouTubeのURLでないものは None を返す。
+
+    なぜ先頭一致（match）で、search ではないのか:
+        re.search は文字列の「どこかに」YouTubeリンクがあれば拾ってしまう。
+        `https://example.com/x?u=https://youtu.be/ID` のような、URLとしては正しいが
+        YouTube以外のリンクの中に別のYouTubeリンクが埋まった入力でも、search だと
+        埋め込まれた動画IDを抽出し、黙って無関係の動画を要約してしまう（US-8 に反する）。
+        match は先頭が YouTube のURLとして一致しなければ None を返すので、これを防げる。
+
+    なぜ動画IDの後方境界（正規表現の (?=$|[?&#])）が要るのか:
+        match でも、ID の後ろを検証しないと `youtu.be/dQw4w9WgXcQextra` や
+        `youtu.be/dQw4w9WgXcQ/garbage` の先頭11桁を拾い、末尾のゴミを無視して
+        別動画 dQw4w9WgXcQ を処理してしまう。境界で、ID直後が終端か `? & #` でなければ
+        None にする（`/` は含めない＝スラッシュ＋ゴミも弾く）（US-8）。
+
+    長さ・空白の門番を置かない理由:
+        受け口は schemas.py の `url: HttpUrl` なので、ここに届く url は必ずURLの形をしている。
+        空白・改行を含む完全に壊れた入力は、この関数に届く前に Pydantic が HTTP 422 で弾く。
+        長さ・空白判定はそれと重複するため持たせない。
     """
-    様々な形式のYouTube URLから動画IDを抽出します。
-    正規表現を使用して、標準、短縮、埋め込み形式のURLに対応します。
+    match = _VIDEO_ID_IN_URL.match(url.strip())
+    return match.group(1) if match else None
+
+
+def _has_usable_transcript(transcript_text: str | None) -> bool:
+    """要約に使える中身があるか。空文字列や空白だけのものは使えないと判断する。"""
+    return bool(transcript_text and transcript_text.strip())
+
+
+def _fetch_any_available_transcript(
+    video_id: str, deadline: _Deadline
+) -> FetchedTranscript | None:
+    """動画に付いている字幕を1本取得する。言語は問わない。
+
+    責務:
+        「どの字幕を使うか」の選択だけを担う。取得中の失敗は例外のまま呼び出し元へ返す。
+
+    選択規則:
+        TranscriptList は 手動作成字幕 → 自動生成字幕 の順に並ぶ。
+        先頭から順に取得し、本文のある字幕が見つかった時点で採用する。
+        先頭トラックが0行、または全行が空白だけでも、締め切りが残っていれば次のトラックを試す。
+        これにより「1本目が空で2本目が正常」な動画でも取りこぼさない（US-4）。
+
+    時間の上限:
+        _TimeoutSession に deadline を渡すことで、ライブラリ内部の各HTTP呼び出しの
+        直前に、残り時間から timeout を計算し直す。渡さないと無制限に待つ。
+
+    戻り値:
+        中身のある字幕。使える字幕が1本も無い / リストが空だった場合は None。
+
+    例外:
+        TranscriptsDisabled       — 字幕が1本も無い（ライブラリが送出）
+        RequestBlocked 等         — YouTube側の制限（ライブラリが送出）
+        requests.RequestException — 接続失敗・タイムアウト
     """
-    # 参考: https://stackoverflow.com/a/7936523 (shorts対応を追加)
-    regex = r"(?:https?://)?(?:www\.)?(?:youtube\.com/(?:shorts/|[^/\n\s]+/[\S]+/|(?:v|e(?:mbed)?)/|\S*?[?&]v=)|youtu\.be/)([a-zA-Z0-9_-]{11})"
-    match = re.search(regex, url)
-    if match:
-        return match.group(1)
+    http_client = _TimeoutSession(deadline)
+    transcript_list = YouTubeTranscriptApi(http_client=http_client).list(video_id)
+    for transcript in transcript_list:
+        if deadline.expired():
+            break
+        fetched = transcript.fetch()
+        # 0行の空トラックだけでなく、全行が空白だけのトラックも「使えない」として飛ばす。
+        # to_raw_data() は行が1件でもあれば truthy になり、後段でタイムスタンプを付けると
+        # "[00:00:00]   " のように _has_usable_transcript が誤って True になるため、ここで弾く。
+        if any(str(row.get("text", "")).strip() for row in fetched.to_raw_data()):
+            return fetched
     return None
 
 
-def _fetch_metadata_oembed(video_id: str) -> dict | None:
+def _fetch_metadata_oembed(video_id: str, deadline: _Deadline) -> dict | None:
     """oEmbed APIでフォールバック用の最低限メタデータを取得する。失敗時はNoneを返す。"""
+    if deadline.expired():
+        logger.warning("締め切り超過のため oEmbed 取得を行いません: video_id=%s", video_id)
+        return None
+
     normalized_url = urlunparse(('https', 'www.youtube.com', '/watch', '', f'v={video_id}', ''))
     oembed_url = OEMBED_URL_TEMPLATE.format(url=normalized_url)
     try:
-        resp = requests.get(oembed_url, timeout=OEMBED_TIMEOUT_SECONDS)
+        resp = requests.get(oembed_url, timeout=deadline.timeout_tuple(OEMBED_TIMEOUT_SECONDS))
         resp.raise_for_status()
         data = resp.json()
         return {
@@ -370,10 +526,16 @@ def get_summary_data(video_url: str) -> SummaryResponse:
     処理順序:
     1. URLから動画IDを抽出
     2. YouTube Data API v3でメタデータを取得（5xx/ネットワーク時のみoEmbedにフォールバック）
-    3. youtube-transcript-apiで字幕を取得
+    3. youtube-transcript-apiで字幕を取得（言語は問わない）
     4. レスポンスを組み立てて返す
+
+    時間の上限:
+        先頭で _Deadline(REQUEST_DEADLINE_SECONDS) を作り、YouTubeへの全通信に渡す。
+        締め切りを過ぎたら新規通信を開始しないため、n8n側のHTTPタイムアウト(90秒)に
+        収まる時間で必ず応答を返す（字幕が取れた実行を n8n が打ち切らないようにするため）。
     """
     logger.info("動画情報の取得処理を開始")
+    deadline = _Deadline(REQUEST_DEADLINE_SECONDS)
 
     # --- 1. URLから動画IDを抽出 ---
     video_id = _extract_video_id(video_url)
@@ -388,7 +550,13 @@ def get_summary_data(video_url: str) -> SummaryResponse:
 
     # --- 2. メタデータ取得（YouTube Data API v3 → oEmbed フォールバック） ---
     metadata = {}
-    metadata_fetch_result = _fetch_metadata_youtube_api(video_id)
+    started = time.perf_counter()
+    metadata_fetch_result = _fetch_metadata_youtube_api(video_id, deadline)
+    logger.info(
+        "メタデータ取得: %.2f秒 fallback=%s",
+        time.perf_counter() - started,
+        metadata_fetch_result.should_fallback,
+    )
     api_failed = False
 
     if metadata_fetch_result.error_code and not metadata_fetch_result.should_fallback:
@@ -400,7 +568,7 @@ def get_summary_data(video_url: str) -> SummaryResponse:
 
     if metadata_fetch_result.should_fallback:
         api_failed = True
-        oembed_data = _fetch_metadata_oembed(video_id)
+        oembed_data = _fetch_metadata_oembed(video_id, deadline)
         if oembed_data is not None:
             metadata = oembed_data
         else:
@@ -408,41 +576,65 @@ def get_summary_data(video_url: str) -> SummaryResponse:
     else:
         metadata = metadata_fetch_result.metadata or {}
 
-    # --- 3. 字幕取得 ---
+    # --- 3. 字幕取得（言語は問わない） ---
     transcript_text = None
     transcript_language = None
     is_generated = None
     transcript_error_code = None
 
-    try:
-        api = YouTubeTranscriptApi()
-        fetched = api.fetch(video_id, languages=TRANSCRIPT_LANGUAGES)
-        transcript_language = fetched.language_code
-        is_generated = fetched.is_generated
+    if deadline.expired():
+        # 締め切りを使い切った状態で通信を始めても無意味なので、理由をネットワーク障害として返す
+        logger.error("締め切り超過のため字幕取得を行いません: video_id=%s", video_id)
+        transcript_error_code = ERROR_NETWORK_ERROR
+    else:
+        # 最も計測したいのは失敗時なので、try/finally で「必ず」所要秒数を残す
+        started = time.perf_counter()
+        fetched = None
+        try:
+            fetched = _fetch_any_available_transcript(video_id, deadline)
+            if fetched is not None:
+                transcript_language = fetched.language_code
+                is_generated = fetched.is_generated
+                transcript_lines = [
+                    f"[{int(elem['start']//3600):02d}:{int(elem['start']%3600//60):02d}:{int(elem['start']%60):02d}] {elem['text']}"
+                    for elem in fetched.to_raw_data()
+                ]
+                transcript_text = "\n".join(transcript_lines)
 
-        raw_data = fetched.to_raw_data()
-        transcript_lines = [
-            f"[{int(elem['start']//3600):02d}:{int(elem['start']%3600//60):02d}:{int(elem['start']%60):02d}] {elem['text']}"
-            for elem in raw_data
-        ]
-        transcript_text = "\n".join(transcript_lines)
-        logger.debug(f"文字起こし取得成功。文字数: {len(transcript_text)}")
-
-    except NoTranscriptFound:
-        logger.warning("字幕が見つかりませんでした: video_id=%s", video_id)
-        transcript_error_code = ERROR_TRANSCRIPT_NOT_FOUND
-    except TranscriptsDisabled:
-        logger.warning("字幕機能が無効化されています: video_id=%s", video_id)
-        transcript_error_code = ERROR_TRANSCRIPT_DISABLED
-    except (YouTubeRequestFailed, RequestBlocked):
-        logger.error("YouTubeへのリクエストがブロックされました: video_id=%s", video_id)
-        transcript_error_code = ERROR_RATE_LIMITED
-    except Exception:
-        logger.error("字幕取得中に予期せぬエラー: video_id=%s", video_id, exc_info=True)
-        transcript_error_code = ERROR_INTERNAL
+        except NoTranscriptFound:
+            # 防御的に残す（後方互換）。新方式は list() で全トラックを走査し find_transcript(languages)
+            # を使わないため、通常発生しない。空トラックは _fetch_any_available_transcript が飛ばし、
+            # 使える字幕が無ければ None → 下の成功判定で TRANSCRIPT_NOT_FOUND になる。
+            logger.warning("要求言語の字幕が見つかりませんでした: video_id=%s", video_id)
+            transcript_error_code = ERROR_TRANSCRIPT_NOT_FOUND
+        except TranscriptsDisabled:
+            logger.warning("字幕機能が無効化されています: video_id=%s", video_id)
+            transcript_error_code = ERROR_TRANSCRIPT_DISABLED
+        except RequestBlocked:
+            # IpBlocked(429)・ボット検知ブロックが該当。「待てば直る」制限
+            logger.warning("YouTube側からブロックされました: video_id=%s", video_id)
+            transcript_error_code = ERROR_RATE_LIMITED
+        except YouTubeRequestFailed:
+            # YouTube側の一般的なHTTPエラー(500/4xx)。制限とは別物なので待っても直らない
+            logger.error("YouTube側のHTTPエラー: video_id=%s", video_id, exc_info=True)
+            transcript_error_code = ERROR_INTERNAL
+        except requests.exceptions.RequestException:
+            logger.error("YouTubeへの接続に失敗: video_id=%s", video_id, exc_info=True)
+            transcript_error_code = ERROR_NETWORK_ERROR
+        except Exception:
+            logger.error("字幕取得中に予期せぬエラー: video_id=%s", video_id, exc_info=True)
+            transcript_error_code = ERROR_INTERNAL
+        finally:
+            logger.info(
+                "字幕取得: %.2f秒 language=%s 自動生成=%s",
+                time.perf_counter() - started,
+                getattr(fetched, "language_code", None),   # 失敗時は None
+                getattr(fetched, "is_generated", None),
+            )
 
     # --- 4. レスポンス組み立て ---
-    success = transcript_text is not None
+    success = _has_usable_transcript(transcript_text)
+
     if success:
         if api_failed:
             error_code = ERROR_METADATA_FAILED
@@ -451,13 +643,12 @@ def get_summary_data(video_url: str) -> SummaryResponse:
             error_code = None
             message = MSG_SUCCESS
     else:
+        # 例外は起きなかったが中身が空だった場合を拾う
+        if transcript_error_code is None:
+            transcript_error_code = ERROR_TRANSCRIPT_NOT_FOUND
+
         error_code = transcript_error_code
         message = ERROR_CODE_TO_MESSAGE.get(error_code, MSG_INTERNAL_ERROR)
-
-        # メタデータもなければ VIDEO_NOT_FOUND
-        if not metadata and api_failed:
-            error_code = ERROR_VIDEO_NOT_FOUND
-            message = MSG_VIDEO_NOT_FOUND
 
     return SummaryResponse(
         success=success,

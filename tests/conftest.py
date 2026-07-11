@@ -70,6 +70,20 @@ def transcript_fetched_mock():
     return mock
 
 
+@pytest.fixture
+def transcript_list_mock(transcript_fetched_mock):
+    """YouTubeTranscriptApi.list() が返す TranscriptList のモック（字幕1本）。
+
+    実装は list() で得たトラックを順に fetch() するため、テストも
+    「反復可能な Transcript のリスト」を返す形に合わせる。
+    """
+    track = MagicMock()
+    track.language_code = transcript_fetched_mock.language_code
+    track.is_generated = transcript_fetched_mock.is_generated
+    track.fetch.return_value = transcript_fetched_mock
+    return [track]
+
+
 # --- YouTube Data API v3 テスト用固定データ ---
 
 @pytest.fixture
