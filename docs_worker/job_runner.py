@@ -267,6 +267,8 @@ class JobRunner:
             self._store.defer_without_counting(job.job_id, reserved_until, self._after(now), reason="CAPTION_PACING")
             return Result.DEFERRED
         self._last_caption_call = self._monotonic()
+        # 字幕 API を呼んだ時刻をログに残す（1分に1本を e2e で確かめるため。E2E-04）
+        logger.info("字幕 API を呼びます: job_id=%s", job.job_id)
         caption = self._caption.fetch(job.video_id)
         # 待ち時間（retry_after・一時的な失敗の待ち・やり直しの1分）は、応答を受けた時刻から数える
         now = self._after(now)

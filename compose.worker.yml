@@ -1,0 +1,69 @@
+# YouTube要約ワーカー（worker）だけの Compose ファイル（設計書001 step 8-2）
+# docker-compose.yml に重ねて使う。docker-compose.yml は変えない（api だけの起動と切り戻しを今までどおりに保つため）
+#
+# 使用方法:
+#   起動:   docker compose -f docker-compose.yml -f compose.worker.yml up -d --build
+#   状態:   docker compose -f docker-compose.yml -f compose.worker.yml ps -a
+#   ログ:   docker compose -f docker-compose.yml -f compose.worker.yml logs -f worker
+#   切り戻し（worker だけ止める）:
+#           docker compose -f docker-compose.yml -f compose.worker.yml stop worker
+#   注意:   今までどおりの `docker compose up -d` / `down` では、このファイルで起動した worker は扱われない
+#
+# 必須の値:
+#   WORKER_SECRETS_DIR … 6つの秘密のファイルを置いたフォルダ（フォルダ 700・ファイル 600・リポの外）
+#                         WSL2 では .env に WORKER_SECRETS_DIR=/home/hirok/.config/youtube-docs-worker/secrets
+#                         この値は、このファイルの中だけで使う
+
+services:
+  worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.worker
+    container_name: youtube-docs-worker
+    # 入口は Windows の 127.0.0.1 だけ。外へは Tailscale serve（:8445）が取り次ぐ
+    ports:
+      - "127.0.0.1:18080:8080"
+    depends_on:
+      - api
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      CAPTION_API_URL: http://api:10000/api/v1/summary
+      WORKER_DB_PATH: /app/data/worker/worker.db
+    volumes:
+      - ./data/worker:/app/data/worker
+    secrets:
+      - intake_api_key
+      - caption_api_key
+      - openai_api_key
+      - google_oauth_client_id
+      - google_oauth_client_secret
+      - google_refresh_token
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+secrets:
+  intake_api_key:
+    file: ${WORKER_SECRETS_DIR:?WORKER_SECRETS_DIR を .env に書いてください}/intake_api_key
+  caption_api_key:
+    file: ${WORKER_SECRETS_DIR:?WORKER_SECRETS_DIR を .env に書いてください}/caption_api_key
+  openai_api_key:
+    file: ${WORKER_SECRETS_DIR:?WORKER_SECRETS_DIR を .env に書いてください}/openai_api_key
+  google_oauth_client_id:
+    file: ${WORKER_SECRETS_DIR:?WORKER_SECRETS_DIR を .env に書いてください}/google_oauth_client_id
+  google_oauth_client_secret:
+    file: ${WORKER_SECRETS_DIR:?WORKER_SECRETS_DIR を .env に書いてください}/google_oauth_client_secret
+  google_refresh_token:
+    file: ${WORKER_SECRETS_DIR:?WORKER_SECRETS_DIR を .env に書いてください}/google_refresh_token

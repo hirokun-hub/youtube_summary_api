@@ -1,0 +1,120 @@
+"""E2E-07：ドキュメントの中身と見た目（設計書001 変わること 7）。
+
+実行環境：デプロイ後。E2E-04 で作ったドキュメントを、worker と同じ OAuth クライアントとリフレッシュトークンで読む
+（appProperties は作ったアプリからしか見えないため。読み取りは worker のコンテナの中で行い、秘密は外へ出さない）。お金はかからない。
+  .venv/bin/python -m pytest -m e2e tests/e2e/test_e2e_07_document_content.py -s
+見た目の最終判断は主観なので、1本のリンクをユーザーに見てもらう（0-1 の 4）。
+後片付け（ゴミ箱へ移す）は、ユーザーの確認が済んでから `trash_documents` で行う。
+"""
+
+import re
+
+import pytest
+
+from tests.e2e._worker_helpers import document_id_from_url, get_jobs, google_documents, load_state
+
+pytestmark = pytest.mark.e2e
+
+EXPECTED_ORDER = ["付録：動画・チャンネル情報", "YouTube時間指定リンクリスト", "動画情報", "概要欄", "タグ", "カテゴリ",
+                  "処理の記録", "文字起こし"]
+
+
+def _text(paragraph: dict) -> str:
+    return "".join(e.get("textRun", {}).get("content", "") for e in paragraph.get("elements", []))
+
+
+def _paragraphs(doc: dict):
+    for element in doc["body"]["content"]:
+        if "paragraph" in element:
+            yield element["paragraph"]
+
+
+def _table_cells(table: dict) -> list[list[str]]:
+    rows = []
+    for row in table["tableRows"]:
+        cells = []
+        for cell in row["tableCells"]:
+            cells.append("".join(_text(c["paragraph"]) for c in cell["content"] if "paragraph" in c).strip())
+        rows.append(cells)
+    return rows
+
+
+def _check_document(job: dict, info: dict) -> list[str]:
+    doc, drive = info["docs"], info["drive"]
+    video_id, job_id = job["video_id"], job["job_id"]
+    printed = []
+
+    # 名前「タイトル ｜ チャンネル ｜ 投稿日」
+    assert re.fullmatch(r".+ ｜ .+ ｜ \d{4}-\d{2}-\d{2}", drive["name"]), drive["name"]
+    # appProperties
+    assert drive["appProperties"] == {"video_id": video_id, "job_id": job_id}
+    # PAGELESS
+    assert doc["documentStyle"]["documentFormat"]["documentMode"] == "PAGELESS"
+
+    paragraphs = list(_paragraphs(doc))
+    # 先頭がサムネイル画像
+    first = paragraphs[0]
+    assert any("inlineObjectElement" in e for e in first["elements"]), "先頭がサムネイル画像ではありません"
+    assert len(doc.get("inlineObjects", {})) == 1
+
+    # 見出しの順と太字
+    headings = []
+    for p in paragraphs:
+        style = p.get("paragraphStyle", {}).get("namedStyleType", "")
+        if style.startswith("HEADING") or style == "TITLE":
+            text = _text(p).strip()
+            headings.append(text)
+            runs = [e["textRun"] for e in p["elements"] if "textRun" in e and e["textRun"]["content"].strip()]
+            assert all(r.get("textStyle", {}).get("bold") for r in runs), f"見出しが太字ではありません: {text}"
+    positions = [headings.index(h) for h in EXPECTED_ORDER]
+    assert positions == sorted(positions), headings
+    assert headings[-1] == "文字起こし"
+    printed.append(f"見出し: {headings}")
+
+    # 本文 12pt・Noto Sans JP・行間 130%
+    body_runs = []
+    for p in paragraphs:
+        if p.get("paragraphStyle", {}).get("namedStyleType", "NORMAL_TEXT") != "NORMAL_TEXT":
+            continue
+        if not _text(p).strip():
+            continue
+        assert round(p["paragraphStyle"].get("lineSpacing", 0)) == 130, p["paragraphStyle"]
+        body_runs += [e["textRun"] for e in p["elements"] if "textRun" in e and e["textRun"]["content"].strip()]
+    assert body_runs
+    sizes = {r.get("textStyle", {}).get("fontSize", {}).get("magnitude") for r in body_runs}
+    fonts = {r.get("textStyle", {}).get("weightedFontFamily", {}).get("fontFamily") for r in body_runs}
+    assert sizes == {12}, sizes
+    assert fonts == {"Noto Sans JP"}, fonts
+
+    # 表の列幅（左の列が 468pt の半分より狭い）と処理の記録
+    tables = [e["table"] for e in doc["body"]["content"] if "table" in e]
+    assert tables
+    for table in tables:
+        columns = table.get("tableStyle", {}).get("tableColumnProperties", [])
+        left = columns[0].get("width", {}).get("magnitude")
+        assert left is not None and left < 234, columns
+    record = dict(r[:2] for r in _table_cells(tables[-1]) if len(r) >= 2)
+    assert re.fullmatch(r"\d+\.\d秒", record["要約にかかった時間"]), record
+    assert re.search(r"約\d+\.\d円", record["要約の費用"]), record
+    printed.append(f"処理の記録: 時間={record['要約にかかった時間']} 費用={record['要約の費用']}")
+
+    # 時間指定リンクの URL の形
+    links = [e["textRun"]["textStyle"]["link"]["url"] for p in paragraphs for e in p["elements"]
+             if e.get("textRun", {}).get("textStyle", {}).get("link", {}).get("url")]
+    time_links = [u for u in links if "?t=" in u]
+    assert time_links, links
+    assert all(re.fullmatch(rf"https://youtu\.be/{re.escape(video_id)}\?t=\d+", u) for u in time_links), time_links
+    return printed
+
+
+def test_e2e_07_document_content_and_layout():
+    job_ids = load_state("e2e04_job_ids")
+    jobs = {j["job_id"]: j for j in get_jobs(job_ids)["jobs"]}
+    doc_ids = {j: document_id_from_url(jobs[j]["document_url"]) for j in job_ids}
+    docs = google_documents(list(doc_ids.values()))
+    for job_id, doc_id in doc_ids.items():
+        info = docs[doc_id]
+        assert info["drive_status"] == 200 and info["docs_status"] == 200
+        for line in _check_document(jobs[job_id], info):
+            print(f"\n[E2E-07] {doc_id[:6]}…: {line}")
+    print(f"\n[E2E-07] ユーザーに見てもらう1本: {jobs[job_ids[0]]['document_url']}")

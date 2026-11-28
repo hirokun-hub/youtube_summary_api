@@ -325,6 +325,102 @@ uvicorn main:app --host 0.0.0.0 --port 10000
 
 ---
 
+## YouTube要約ワーカー（worker）
+
+URL を受け付けてストックに貯め、1分に1本ずつ「字幕取得 → 要約（OpenAI）→ Google ドキュメント作成」を進める別の箱です（設計書 `docs/specs/001_2026-11-28_YouTube要約ワーカー.md`）。
+`docker-compose.yml` には書かず、`compose.worker.yml` を重ねて使います（api だけの起動と切り戻しを今までどおりに保つため）。
+
+| 入口 | 鍵 | 内容 |
+|---|---|---|
+| `POST https://endoke-pc.tailee48cd.ts.net:8445/api/v1/jobs` | `X-API-KEY`（1Password「YouTube Docs Worker Intake Key」） | `{"url": "..."}` か `{"urls": [...]}`。202 と `message`（例「受け付けました（待ち 3本）」） |
+| `GET https://endoke-pc.tailee48cd.ts.net:8445/api/v1/jobs?ids=a,b` | 不要 | 各1本の状態 |
+| `GET https://endoke-pc.tailee48cd.ts.net:8445/` | 不要 | 状態ページ（Tailscale の中だけ） |
+
+コンテナの入口は Windows の `127.0.0.1:18080` だけで、外へは Tailscale serve（`tailscale serve --bg --https=8445 http://127.0.0.1:18080`）が取り次ぎます。
+
+### 秘密の置き方
+
+秘密は環境変数では渡さず、Docker の file 形式の secrets で `/run/secrets/` に渡します。WSL2 の置き場所は
+`/home/hirok/.config/youtube-docs-worker/secrets/`（フォルダ 700・ファイル 600・リポの外）で、`.env` に次の1行を書きます。
+
+```bash
+WORKER_SECRETS_DIR=/home/hirok/.config/youtube-docs-worker/secrets
+```
+
+1Password（`ai-vault`）から WSL2 のファイルへは、Mac で次の形で書きます（値は画面にもログにも出ません）。
+1Password の項目名に「(」があると `op://` の参照に名前を使えないので、項目の ID で書きます。
+
+```bash
+D=/home/hirok/.config/youtube-docs-worker/secrets
+ai-vault run --why "YouTube Docs Workerの秘密をWSL2へ置く" \
+  --env 'X=op://ai-vault/<項目ID>/<欄>' \
+  -- sh -c "printf %s \"\$X\" | ssh wsl-sh 'umask 077; cat > $D/<secrets名> && chmod 600 $D/<secrets名>'"
+```
+
+| secrets名 | 1Password の項目（ID） | 欄 |
+|---|---|---|
+| `intake_api_key` | YouTube Docs Worker Intake Key（`qr425gofym75gyljsptkupukzy`） | `credential` |
+| `caption_api_key` | YouTube Summary API Key (endoke-pc)（`dx7p4ic2wiqy5zxndebyy2d3hq`） | `credential` |
+| `openai_api_key` | OpenAI API Key (youtube-docs-worker)（`g2azjnlr3l7dssd7grwd25qj6e`） | `credential` |
+| `google_oauth_client_id` | Google OAuth Client (youtube-docs-worker)（`mwrb25j7w3h4mygnmeuqpncwoa`） | `client_id` |
+| `google_oauth_client_secret` | Google OAuth Client (youtube-docs-worker)（`mwrb25j7w3h4mygnmeuqpncwoa`） | `client_secret` |
+| `google_refresh_token` | Google Refresh Token (youtube-docs-worker)（`am7ede2bpnpyjghfxw6whtscfa`） | `refresh_token` |
+
+### 起動・停止
+
+```bash
+docker compose -f docker-compose.yml -f compose.worker.yml up -d --build   # api と worker を起動
+docker compose -f docker-compose.yml -f compose.worker.yml ps -a           # 状態
+docker compose -f docker-compose.yml -f compose.worker.yml logs -f worker  # ログ
+docker compose -f docker-compose.yml -f compose.worker.yml restart worker  # worker だけ再起動
+curl http://127.0.0.1:18080/healthz                                         # Windows/WSL2 の中から
+```
+
+ストック（SQLite）は `data/worker/worker.db` に残ります（bind mount）。再起動しても、処理中だった1本は待ちの先頭に戻って続きから進みます。
+
+### 切り戻し（worker だけを止め、api は今までどおり）
+
+1. 両方のファイルを指定して worker を止める
+   ```bash
+   docker compose -f docker-compose.yml -f compose.worker.yml stop worker
+   ```
+2. 止まったことと、api が今までどおり答えることを確かめる
+   ```bash
+   docker compose -f docker-compose.yml -f compose.worker.yml ps -a worker   # STATUS が Exited（-a が無いと止まったコンテナは出ない）
+   curl -X POST http://localhost:10000/api/v1/summary \
+     -H "Content-Type: application/json" -H "X-API-KEY: your-api-key" \
+     -d '{"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}'
+   ```
+
+**注意**：今までどおりの `docker compose up -d` / `docker compose down` は `docker-compose.yml` だけを読むので、別のファイルで起動した worker は止まりません（`down` では「孤児」の警告が出るだけ）。worker を扱うときは必ず両方のファイルを指定します。
+iPhone のショートカットを n8n に戻す場合は、送り先を n8n の Webhook に戻すだけです（n8n の「YouTube Transcription」は予備期間のあいだ有効のまま）。
+
+### Google の許可が切れたとき（一時停止の理由が「Google の許可切れ」）
+
+1. Mac で許可を取り直し、新しいリフレッシュトークンを画面に出さずに 1Password へ入れる（ブラウザで Google の許可の画面が開くので、許可する）
+   ```bash
+   ai-vault run --why "YouTube Docs WorkerのGoogle許可を取り直す" \
+     --env 'GOOGLE_OAUTH_CLIENT_ID=op://ai-vault/mwrb25j7w3h4mygnmeuqpncwoa/client_id' \
+     --env 'GOOGLE_OAUTH_CLIENT_SECRET=op://ai-vault/mwrb25j7w3h4mygnmeuqpncwoa/client_secret' \
+     -- python3 scripts/obtain_google_refresh_token.py \
+   | ai-vault edit --why "YouTube Docs WorkerのGoogle許可を更新" am7ede2bpnpyjghfxw6whtscfa --set-secret refresh_token
+   ```
+   `scripts/obtain_google_refresh_token.py` は標準ライブラリだけで動き、127.0.0.1 で受ける形と PKCE を使い、`drive.file` だけを求めます。リフレッシュトークンだけを標準出力に出し、案内は標準エラーに出します。
+2. 上の「秘密の置き方」の方法で、WSL2 の `google_refresh_token` を書き換える
+   ```bash
+   D=/home/hirok/.config/youtube-docs-worker/secrets
+   ai-vault run --why "YouTube Docs Workerの新しいGoogle許可をWSL2へ置く" \
+     --env 'X=op://ai-vault/am7ede2bpnpyjghfxw6whtscfa/refresh_token' \
+     -- sh -c "printf %s \"\$X\" | ssh wsl-sh 'umask 077; cat > $D/google_refresh_token && chmod 600 $D/google_refresh_token'"
+   ```
+3. worker だけを再起動する。起動時の確かめで一時停止が解け、待ちに戻していた1本から自動で再開する
+   ```bash
+   ssh wsl-sh 'cd ~/Development/youtube_summary_api && docker compose -f docker-compose.yml -f compose.worker.yml restart worker'
+   ```
+4. 状態ページ（`https://endoke-pc.tailee48cd.ts.net:8445/`）で「動作中」に戻ったことを確かめる
+
+---
+
 ## テスト
 
 ```bash
@@ -371,17 +467,25 @@ pytest tests/ -v
 │       └── youtube_search.py       # /search 用: search.list → videos.list → channels.list
 ├── tests/                           # 207 件、全モック
 ├── data/
-│   └── usage/
-│       ├── .gitkeep
-│       └── usage.db                # SQLite (WAL mode、bind mount で永続化、Git 管理外)
+│   ├── usage/
+│   │   ├── .gitkeep
+│   │   └── usage.db                # SQLite (WAL mode、bind mount で永続化、Git 管理外)
+│   └── worker/                     # YouTube要約ワーカーのストック worker.db（Git 管理外）
+├── docs_worker/                     # YouTube要約ワーカー（受付・順番係・要約・Google ドキュメント・状態ページ）
+├── scripts/
+│   └── obtain_google_refresh_token.py  # Google の許可の取り直し（worker 用）
 ├── docker/
-│   └── Dockerfile.api
+│   ├── Dockerfile.api
+│   └── Dockerfile.worker
 ├── docker-compose.yml              # 本番 (port 10000、SQLite bind mount あり)
+├── compose.worker.yml              # worker（docker-compose.yml に重ねる。127.0.0.1:18080）
+├── compose.worker-e2e.yml          # E2E-06 の残高切れ試験専用（本番と切り離した別プロジェクト）
 ├── docker-compose.override.yml     # 開発用プロファイル
 ├── compose.staging.yml             # 仮運用 (port 10001、本番並走可能)
 ├── main.py
 ├── requirements.txt
 ├── requirements-dev.txt
+├── requirements-worker.txt
 └── pytest.ini
 ```
 

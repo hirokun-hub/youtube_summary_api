@@ -1,0 +1,86 @@
+# E2E-06 の残高切れ試験だけに使う、本番と切り離した Compose プロジェクト（設計書001 §6-3「試験と本番の分離」）
+#
+# 中身は worker（本番と同じ Dockerfile）とスタブ1つだけ。DB は使い捨ての volume、secrets はダミーの値、
+# 宛先（字幕 API・OpenAI・Google のトークン・Drive・Docs）はすべてスタブ。本番の DB・secrets・Tailscale serve には触れない。
+# ネットワークは internal（外へ出られない）にし、本物の外部サービスには一切つながない（サムネイルの取得も失敗して、サムネイル無しで続く）。
+# そのため入口のポートは開けず、確かめは `docker compose exec` で中から行う。
+#
+# 使用方法（-p と -f は必ず両方付ける。-f が無いと既定のファイルの api が出てきて確かめにならない）:
+#   確かめ: docker compose -p youtube-docs-worker-e2e -f compose.worker-e2e.yml config
+#   起動:   docker compose -p youtube-docs-worker-e2e -f compose.worker-e2e.yml up -d --build
+#   片付け: docker compose -p youtube-docs-worker-e2e -f compose.worker-e2e.yml down -v
+
+name: youtube-docs-worker-e2e
+
+services:
+  stub:
+    image: python:3.12-slim
+    command: ["python", "/stubs/stub_server.py"]
+    volumes:
+      - ./tests/e2e/stubs:/stubs:ro
+    networks:
+      - e2e
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.worker
+    depends_on:
+      - stub
+    environment:
+      LOG_LEVEL: INFO
+      CAPTION_API_URL: http://stub:9000/caption/api/v1/summary
+      WORKER_DB_PATH: /app/data/worker/worker.db
+      OPENAI_API_BASE_URL: http://stub:9000/openai
+      GOOGLE_OAUTH_TOKEN_URL: http://stub:9000/google/token
+      GOOGLE_DRIVE_API_BASE_URL: http://stub:9000/google/drive
+      GOOGLE_DRIVE_UPLOAD_BASE_URL: http://stub:9000/google/upload
+      GOOGLE_DOCS_API_BASE_URL: http://stub:9000/google/docs
+      DRIVE_FOLDER_ID: e2e06-dummy-folder
+      PAUSE_PROBE_INTERVAL_SECONDS: "5"
+      PACER_INTERVAL_SECONDS: "2"
+    volumes:
+      - e2e_worker_data:/app/data/worker
+    secrets:
+      - intake_api_key
+      - caption_api_key
+      - openai_api_key
+      - google_oauth_client_id
+      - google_oauth_client_secret
+      - google_refresh_token
+    networks:
+      - e2e
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+
+networks:
+  e2e:
+    internal: true
+
+volumes:
+  e2e_worker_data:
+
+secrets:
+  intake_api_key:
+    file: ./tests/e2e/stubs/dummy_secrets/intake_api_key
+  caption_api_key:
+    file: ./tests/e2e/stubs/dummy_secrets/caption_api_key
+  openai_api_key:
+    file: ./tests/e2e/stubs/dummy_secrets/openai_api_key
+  google_oauth_client_id:
+    file: ./tests/e2e/stubs/dummy_secrets/google_oauth_client_id
+  google_oauth_client_secret:
+    file: ./tests/e2e/stubs/dummy_secrets/google_oauth_client_secret
+  google_refresh_token:
+    file: ./tests/e2e/stubs/dummy_secrets/google_refresh_token
