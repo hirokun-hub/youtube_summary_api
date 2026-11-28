@@ -86,13 +86,22 @@ def _check_document(job: dict, info: dict) -> list[str]:
     assert sizes == {12}, sizes
     assert fonts == {"Noto Sans JP"}, fonts
 
-    # 表の列幅（左の列が 468pt の半分より狭い）と処理の記録
+    # 表の列幅（合計 300pt 以下・左の列は 150pt 以下）と見た目（薄いグレーの線・見出しの行の背景）と処理の記録
     tables = [e["table"] for e in doc["body"]["content"] if "table" in e]
     assert tables
     for table in tables:
         columns = table.get("tableStyle", {}).get("tableColumnProperties", [])
-        left = columns[0].get("width", {}).get("magnitude")
-        assert left is not None and left < 234, columns
+        widths = [c.get("width", {}).get("magnitude") for c in columns]
+        assert None not in widths and sum(widths) <= 301 and widths[0] <= 150, widths
+        header_cells = table["tableRows"][0]["tableCells"]
+        for cell in header_cells:
+            style = cell["tableCellStyle"]
+            assert style.get("backgroundColor", {}).get("color"), "見出しの行に背景がありません"
+            assert style["borderTop"]["width"]["magnitude"] == 0.75, style["borderTop"]
+            # 見出しの行に空の1行が混ざっていない
+            text = "".join(e.get("textRun", {}).get("content", "") for p in cell["content"]
+                           for e in p.get("paragraph", {}).get("elements", []))
+            assert text.count("\n") == 1, repr(text)
     record = dict(r[:2] for r in _table_cells(tables[-1]) if len(r) >= 2)
     assert re.fullmatch(r"\d+\.\d秒", record["要約にかかった時間"]), record
     assert re.search(r"約\d+\.\d円", record["要約の費用"]), record

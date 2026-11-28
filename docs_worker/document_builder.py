@@ -20,7 +20,11 @@ BODY_PT = 12
 TABLE_PT = 11
 LINE_HEIGHT = 1.3
 HEADING_PT = {"h1": 21, "h2": 16, "h3": 13, "h4": 13, "h5": 13, "h6": 13}
-TABLE_MAX_WIDTH_PT = 468.0
+TABLE_MAX_WIDTH_PT = 300.0  # iPhone の画面に収まる幅（2026-11-29 ユーザー確定。前は 468pt で右がはみ出した）
+TABLE_BORDER = "border:0.75pt solid #d0d5dd;"  # 薄いグレーの細い線
+TABLE_HEADER_BG = "background-color:#eef1f5;"  # 見出しの行の薄いグレーの背景
+# 表のすぐ後の小さな空の段落（次の文章が表にくっつかないように）
+TABLE_SPACER = '<p style="font-size:6pt;line-height:1.0;margin:0;"></p>'
 CELL_PAD_PT = 5
 HALF_WIDTH_RATIO = 0.52
 THUMBNAIL_NAMES = ("maxresdefault", "sddefault", "hqdefault", "mqdefault")
@@ -75,7 +79,7 @@ def text_width_pt(text, size: float) -> float:
 
 
 def column_widths(columns: list[list[str]], size: float = TABLE_PT) -> list[float]:
-    """列ごとの幅。左の列は項目名の一番長い幅、ほかの列は中身の幅。合計 468pt を超える分は右の列を縮める。"""
+    """列ごとの幅。左の列は項目名の一番長い幅、ほかの列は中身の幅。合計 300pt を超える分は右の列を縮める（左は上限の半分まで）。"""
     natural = [max((text_width_pt(c, size) for c in col), default=0) + 2 * CELL_PAD_PT + 4 for col in columns]
     if sum(natural) <= TABLE_MAX_WIDTH_PT:
         return natural
@@ -131,7 +135,9 @@ def render_markdown(text: str) -> str:
             existing = tokens[idx].attrGet("style") or ""
             tokens[idx].attrSet("style", _cell_style(widths[c]) + existing)
         i = j + 1
-    return _MD.renderer.render(tokens, _MD.options, {})
+    html_out = _MD.renderer.render(tokens, _MD.options, {})
+    # 表の中のタグの間の改行を取る（Drive が見出しの行の最後の欄に空の1行として取り込むため。E2E-07 で実測）
+    return re.sub(r"<table>.*?</table>", lambda m: re.sub(r">\s+<", "><", m.group(0)), html_out, flags=re.S)
 
 
 # --- 時間指定リンク（§5-4） ---
@@ -255,13 +261,15 @@ def apply_styles(body: str) -> str:
         else:
             extra = "margin:12pt 0 4pt 0;"
         bold = "font-weight:bold;" if tag.startswith("h") or tag == "th" else ""
-        add = f"font-size:{size}pt;{extra}{FONT_FAMILY}{bold}"
+        table_look = TABLE_BORDER + (TABLE_HEADER_BG if tag == "th" else "") if tag in ("td", "th") else ""
+        add = f"font-size:{size}pt;{extra}{FONT_FAMILY}{bold}{table_look}"
         body = re.sub(rf'<{tag} style="', f'<{tag} style="{add}', body)   # 幅などを先に書いたセル
         body = re.sub(rf"<{tag}(?=[>])", f'<{tag} style="{add}"', body)
     body = body.replace("<strong>", f'<span style="font-weight:bold;{FONT_FAMILY}">').replace("</strong>", "</span>")
     body = body.replace('<span style="font-weight:bold">', f'<span style="font-weight:bold;{FONT_FAMILY}">')
     body = re.sub(r"<code(?=[ >])", f'<code style="{FONT_FAMILY}"', body)
-    return body
+    # 表の後の余白は、スタイルを付け終えてから入れる（本文の段落の規則を当てないため）
+    return body.replace("</table>", "</table>" + TABLE_SPACER)
 
 
 def _wrap(title: str, body: str) -> str:

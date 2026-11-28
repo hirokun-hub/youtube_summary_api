@@ -86,7 +86,9 @@ def test_db_body_order(doc):
 
 def test_db_style_numbers(doc):
     body = _body(doc)
-    for p in re.findall(r"<p[ >][^>]*>", body):
+    paragraphs = re.findall(r"<p[ >][^>]*>", body.replace(db.TABLE_SPACER, ""))  # 表の後の余白の段落は除く
+    assert paragraphs
+    for p in paragraphs:
         assert "font-size:12pt;line-height:1.3;margin:0 0 6pt 0;font-family:'Noto Sans JP';" in p
     for li in re.findall(r"<li[ >][^>]*>", body):
         assert "font-size:12pt;line-height:1.3;" in li
@@ -116,6 +118,24 @@ def test_db_code_block_and_inline_code_use_body_style():
     assert "x = &#x27;山田&#x27;" in body or "x = &#39;山田&#39;" in body or "x = '山田'" in body
 
 
+def test_db_table_look_borders_header_background_and_spacing(doc):
+    """表の見た目（§5-4。2026-11-29 ユーザーが見本 B で確定）：薄いグレーの線・見出しの行の背景・表の後の余白。"""
+    body = _body(doc)
+    for cell in re.findall(r"<t[dh][ >][^>]*>", body):
+        assert "border:0.75pt solid #d0d5dd;" in cell
+    for th in re.findall(r"<th[ >][^>]*>", body):
+        assert "background-color:#eef1f5;" in th
+    for td in re.findall(r"<td[ >][^>]*>", body):
+        assert "background-color" not in td
+    assert body.count("</table>") == body.count('</table><p style="font-size:6pt;line-height:1.0;margin:0;"></p>')
+
+
+def test_db_markdown_table_has_no_whitespace_between_tags(doc):
+    """AI の表の HTML のタグの間に改行があると、Drive が見出しの行の最後の欄に空の1行として取り込む（E2E-07 で実測）。"""
+    first_table = re.search(r"<table>.*?</table>", _body(doc), re.S).group(0)
+    assert not re.search(r">\s+<", first_table)
+
+
 # --- 表の列幅 ---
 
 def _table_widths(table_html):
@@ -130,8 +150,8 @@ def test_db_table_widths(doc):
     assert len(tables) == 3  # 要約の中の表・動画情報・処理の記録
     for table in tables:
         widths = _table_widths(table)
-        assert sum(widths) <= 469  # 468pt（四捨五入の分だけ余裕）
-        assert widths[0] < 468 / 2
+        assert sum(widths) <= 301  # 300pt（四捨五入の分だけ余裕。iPhone の画面に収まる幅）
+        assert widths[0] <= 150
         assert "padding:2pt 5pt;" in table
     # 左の列は項目名の一番長い幅に合わせる（「字幕API 本日消費units」）
     proc = tables[2]
@@ -141,9 +161,9 @@ def test_db_table_widths(doc):
 
 def test_db_column_widths_cap():
     widths = db.column_widths([["項目"], ["あ" * 100]])
-    assert sum(widths) == pytest.approx(468)
+    assert sum(widths) == pytest.approx(300)
     small = db.column_widths([["項目"], ["短い"]])
-    assert sum(small) < 468
+    assert sum(small) < 300
 
 
 # --- 時間指定リンク ---
