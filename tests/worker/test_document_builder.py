@@ -76,7 +76,7 @@ def test_db_name_without_metadata():
 
 def test_db_body_order(doc):
     body = _body(doc)
-    order = ["<h1", "チャンネル</span>：", "投稿日</span>：", "長さ</span>：", "結論", "付録：動画・チャンネル情報",
+    order = ["<h1", "テストch ・ 2026-11-20 ・ 1:02:05", "結論", "付録：動画・チャンネル情報",
              "YouTube時間指定リンクリスト", ">動画情報<", ">概要欄<", ">タグ<", ">カテゴリ<", ">処理の記録<", ">文字起こし<"]
     positions = [body.index(marker) for marker in order]
     assert positions == sorted(positions)
@@ -84,38 +84,112 @@ def test_db_body_order(doc):
 
 # --- §5-4 の数値 ---
 
+def _main_and_muted(body: str) -> tuple[str, str]:
+    main, _, muted = body.partition(db.SECTION_RULE)
+    assert muted, "要約の本文と付録の境目の横線がありません"
+    return main, muted
+
+
+HEAD_LINE_P = ("<p style=\"font-size:13pt;line-height:1.5;margin:0 0 6pt 0;color:#1f2328;font-family:'Noto Sans JP';"
+               "font-size:12pt;color:#57606a;\">")
+
+
 def test_db_style_numbers(doc):
+    """§5-4（2026-11-29 ユーザー確定のシンプル版）：本文 12pt・行間 1.5・墨色、表 11pt・行間 1.15、見出しは太字と余白。"""
     body = _body(doc)
-    paragraphs = re.findall(r"<p[ >][^>]*>", body.replace(db.TABLE_SPACER, ""))  # 表の後の余白の段落は除く
+    main, muted = _main_and_muted(body)
+    paragraphs = [p for p in re.findall(r"<p[ >][^>]*>", main.replace(db.TABLE_SPACER, "")) if p != HEAD_LINE_P]
     assert paragraphs
     for p in paragraphs:
-        assert "font-size:12pt;line-height:1.3;margin:0 0 6pt 0;font-family:'Noto Sans JP';" in p
-    for li in re.findall(r"<li[ >][^>]*>", body):
-        assert "font-size:12pt;line-height:1.3;" in li
+        assert "font-size:13pt;line-height:1.5;margin:0 0 6pt 0;color:#1f2328;font-family:'Noto Sans JP';" in p
+    for li in re.findall(r"<li[ >][^>]*>", main):
+        assert "font-size:13pt;line-height:1.5;" in li
     for cell in re.findall(r"<t[dh][ >][^>]*>", body):
-        assert "font-size:11pt;line-height:1.3;font-family:'Noto Sans JP';" in cell
+        assert "font-size:12pt;line-height:1.15;" in cell and "font-family:'Noto Sans JP';" in cell
     for th in re.findall(r"<th[ >][^>]*>", body):
         assert "font-weight:bold" in th
-    assert re.search(r"<h1 style=\"font-size:21pt;margin:12pt 0 4pt 0;font-family:'Noto Sans JP';font-weight:bold;\"", body)
-    assert re.search(r"<h2 style=\"font-size:16pt;[^\"]*font-weight:bold;\"", body)
-    assert re.search(r"<h3 style=\"font-size:13pt;[^\"]*font-weight:bold;\"", body)
+    assert re.search(r"<h1 style=\"font-size:22pt;margin:12pt 0 12pt 0;color:#111827;font-family:'Noto Sans JP';"
+                     r"font-weight:bold;\"", body)
+    assert re.search(r"<h2 style=\"font-size:17pt;margin:18pt 0 10pt 0;[^\"]*font-weight:bold;\"", body)
+    assert re.search(r"<h3 style=\"font-size:14pt;margin:18pt 0 10pt 0;[^\"]*font-weight:bold;\"", body)
     assert "<strong>" not in body and "<b>" not in body
     assert "<span style=\"font-weight:bold;font-family:'Noto Sans JP';\">大事な点</span>" in body
 
 
+def test_db_head_line_is_one_muted_line(doc):
+    """チャンネル・投稿日・長さは、題名の下のグレーの1行にまとめる。"""
+    body = _body(doc)
+    assert HEAD_LINE_P + "テストch ・ 2026-11-20 ・ 1:02:05</p>" in body
+    assert "チャンネル</span>：" not in body.split("<h2", 1)[0]
+
+
+def test_db_appendix_is_muted_after_rule(doc):
+    """付録（動画情報〜文字起こし）は横線の後ろで、本文 11pt・グレー。要約の本文と時間指定リンクは横線の前。"""
+    main, muted = _main_and_muted(_body(doc))
+    assert "結論" in main and "YouTube時間指定リンクリスト" in main
+    for name in ("動画情報", "概要欄", "タグ", "カテゴリ", "処理の記録", "文字起こし"):
+        assert f">{name}<" in muted and f">{name}<" not in main
+    for p in re.findall(r"<p[ >][^>]*>", muted.replace(db.TABLE_SPACER, "")):
+        assert "font-size:12pt;line-height:1.5;margin:0 0 6pt 0;color:#57606a;" in p
+
+
+def test_db_section_rule_is_its_own_paragraph(doc):
+    """横線は専用の小さな段落の中に置く（Drive が見出しの中に入れると、横線と見出しがくっつく。2026-11-29 実測）。"""
+    body = _body(doc)
+    assert body.count("<hr>") == 1
+    assert "<hr><p style=" in body
+
+
+def test_db_failure_document_appendix_is_muted():
+    draft = db.build_failure_document(CAPTION, HISTORY, DocKind.CAPTION_FAILED, VID)
+    main, muted = _main_and_muted(_body(draft))
+    assert ">動画情報<" in muted and "【文字起こし失敗】" in main
+
+
+@pytest.mark.parametrize("markdown,expected", [
+    ("話し手は、**書きやすく、読みやすい「f文字列」**を使う。", "<strong>書きやすく、読みやすい「f文字列」</strong>を使う"),
+    ("**普通の太字**です。", "<strong>普通の太字</strong>です"),
+])
+def test_db_cjk_bold_is_rendered(markdown, expected):
+    """日本語の文の中で CommonMark が太字にしない **…**（閉じの前が記号・後ろが文字）も太字にする（2026-11-29 実測）。"""
+    assert expected in db.render_markdown(markdown)
+
+
+def test_db_cjk_bold_fix_does_not_touch_code():
+    html_out = db.render_markdown("`**x**` と\n\n```\n**y**\n```")
+    assert "<code>**x**</code>" in html_out and "**y**" in html_out and "<strong>" not in html_out
+
+
 def test_db_code_block_and_inline_code_use_body_style():
-    """AI の要約にコードの囲み（```）や `コード` があっても、本文と同じ見た目にする（§5-4。E2E-07 で Courier・行間なしを実測）。"""
+    """AI の要約にコードの囲み（```）や `コード` があっても、本文と同じ字体にする（§5-4。E2E-07 で Courier・行間なしを実測）。
+    コードの囲みは、字下げと少し落とした色で本文と見分ける（背景色は Drive の変換で消える）。"""
     summary = dict(SUMMARY, summary_markdown="## 例\n\n```python\nx = '山田'\nprint(x)\n```\n\n本文の `x` です。")
     body = _body(db.build_summary_document(CAPTION, summary, RECORD, VID))
     pres = re.findall(r"<pre[ >][^>]*>", body)
     assert pres
     for pre in pres:
-        assert "font-size:12pt;line-height:1.3;margin:0 0 6pt 0;font-family:'Noto Sans JP';" in pre
+        assert ("font-size:13pt;line-height:1.4;margin:0 0 6pt 0;margin-left:14pt;color:#3b4452;"
+                "font-family:'Noto Sans JP';") in pre
     codes = re.findall(r"<code[ >][^>]*>", body)
     assert len(codes) == 2
     for code in codes:
         assert "font-family:'Noto Sans JP';" in code
     assert "x = &#x27;山田&#x27;" in body or "x = &#39;山田&#39;" in body or "x = '山田'" in body
+
+
+def test_db_column_widths_keeps_short_columns_and_shrinks_long_one():
+    """合計が 300pt を超えるときは長い列だけを縮め、短い数字の列は縮めない（2026-11-29 実測：「000000012 / 3」と折り返した）。"""
+    columns = [["目的", "先頭をゼロで埋め、全体を10文字にする"], ["書き方の例", "f'{123:010}'"], ["表示結果", "0000000123"]]
+    natural = [max(db.text_width_pt(c, 12) for c in col) + 2 * 7 + 4 for col in columns]
+    widths = db.column_widths(columns)
+    assert sum(widths) == pytest.approx(300)
+    assert widths[1] == pytest.approx(natural[1]) and widths[2] == pytest.approx(natural[2])
+    assert widths[0] < natural[0]
+
+
+def test_db_text_width_narrow_chars():
+    """細い記号（' { } , : など）は普通の半角より狭く見積もる（PDF で実測して合わせた）。"""
+    assert db.text_width_pt("'{},", 10) < db.text_width_pt("abcd", 10) < db.text_width_pt("ああああ", 10)
 
 
 def test_db_table_look_borders_header_background_and_spacing(doc):
@@ -127,7 +201,7 @@ def test_db_table_look_borders_header_background_and_spacing(doc):
         assert "background-color:#eef1f5;" in th
     for td in re.findall(r"<td[ >][^>]*>", body):
         assert "background-color" not in td
-    assert body.count("</table>") == body.count('</table><p style="font-size:6pt;line-height:1.0;margin:0;"></p>')
+    assert body.count("</table>") == body.count("</table>" + db.TABLE_SPACER)
 
 
 def test_db_markdown_table_has_no_whitespace_between_tags(doc):
@@ -152,10 +226,11 @@ def test_db_table_widths(doc):
         widths = _table_widths(table)
         assert sum(widths) <= 301  # 300pt（四捨五入の分だけ余裕。iPhone の画面に収まる幅）
         assert widths[0] <= 150
-        assert "padding:2pt 5pt;" in table
+        # 上を下より 2pt 多く（Drive の余白の重なりを PDF で測ってそろえた値）
+        assert "padding:4pt 7pt 2pt 7pt;" in table
     # 左の列は項目名の一番長い幅に合わせる（「字幕API 本日消費units」）
     proc = tables[2]
-    expected_left = db.text_width_pt("字幕API 本日消費units", 11) + 2 * 5 + 4
+    expected_left = db.text_width_pt("字幕API 本日消費units", 12) + 2 * 7 + 4
     assert _table_widths(proc)[0] == round(expected_left)
 
 

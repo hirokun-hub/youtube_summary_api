@@ -28,6 +28,9 @@ def resp(status=200, payload=None, headers=None):
 
 
 TOKEN_OK = resp(200, {"access_token": "at-1", "expires_in": 3600})
+# 仕上げの最初の読み取り（本文の最後の位置。字体を指定し直す範囲）
+END_OK = resp(200, {"body": {"content": [{"paragraph": {"elements": [
+    {"startIndex": 1, "endIndex": 10, "textRun": {"textStyle": {"weightedFontFamily": {"fontFamily": "Noto Sans JP"}}}}]}}]}})
 
 
 class FakeSession:
@@ -171,17 +174,19 @@ def test_gp_docs_error_kinds(status, kind):
 
 def test_gp_finish_layout_pageless_and_thumbnail_order_and_width():
     image = resp(200, headers={"Content-Type": "image/jpeg"})
-    session = FakeSession(requests_=[resp(200), resp(200, {"revisionId": "R1"}), resp(200)], gets=[resp(404), resp(404), image])
+    session = FakeSession(requests_=[END_OK, resp(200), resp(200, {"revisionId": "R1"}), resp(200)], gets=[resp(404), resp(404), image])
     assert publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates) is True
     assert [u.rsplit("/", 1)[1] for u in session.get_calls] == ["maxresdefault.jpg", "sddefault.jpg", "hqdefault.jpg"]
-    first = session.request_calls[0][2]["json"]["requests"][0]
+    read = session.request_calls[0]
+    assert read[0] == "GET" and read[2]["params"] == {"fields": "body.content"}
+    first = session.request_calls[1][2]["json"]["requests"][0]
     assert first["updateDocumentStyle"]["documentStyle"]["documentFormat"]["documentMode"] == "PAGELESS"
-    assert session.request_calls[0][1] == "http://docs/documents/DOC1:batchUpdate"
-    check = session.request_calls[1]
+    assert session.request_calls[1][1] == "http://docs/documents/DOC1:batchUpdate"
+    check = session.request_calls[2]
     assert check[0] == "GET" and check[1] == "http://docs/documents/DOC1"
     assert check[2]["params"] == {"fields": "revisionId,inlineObjects"}
-    assert session.request_calls[2][2]["json"]["writeControl"] == {"requiredRevisionId": "R1"}
-    second = session.request_calls[2][2]["json"]["requests"][0]["insertInlineImage"]
+    assert session.request_calls[3][2]["json"]["writeControl"] == {"requiredRevisionId": "R1"}
+    second = session.request_calls[3][2]["json"]["requests"][0]["insertInlineImage"]
     assert second["location"] == {"index": 1}
     assert second["uri"].endswith("/hqdefault.jpg")
     assert second["objectSize"]["width"] == {"magnitude": 540, "unit": "PT"}
@@ -189,14 +194,14 @@ def test_gp_finish_layout_pageless_and_thumbnail_order_and_width():
 
 
 def test_gp_no_thumbnail_continues():
-    session = FakeSession(requests_=[resp(200), resp(200, {"revisionId": "R1"})], gets=[resp(404)])
+    session = FakeSession(requests_=[END_OK, resp(200), resp(200, {"revisionId": "R1"})], gets=[resp(404)])
     assert publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates) is False
-    assert len(session.request_calls) == 2
+    assert len(session.request_calls) == 3
 
 
 def test_gp_thumbnail_insert_failure_is_not_error():
     image = resp(200, headers={"Content-Type": "image/jpeg"})
-    session = FakeSession(requests_=[resp(200), resp(200, {"revisionId": "R1"}), resp(400)], gets=[image])
+    session = FakeSession(requests_=[END_OK, resp(200), resp(200, {"revisionId": "R1"}), resp(400)], gets=[image])
     assert publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates) is False
 
 
@@ -267,7 +272,7 @@ def test_gp_repr_hides_secrets():
 def test_gp_finish_layout_twice_inserts_thumbnail_once():
     """画像の挿入の直後（完了の保存の前）に止まって再開しても、同じ文書に2枚目を入れない。"""
     image = resp(200, headers={"Content-Type": "image/jpeg"})
-    session = FakeSession(requests_=[resp(200), resp(200, {"revisionId": "R1"}), resp(200),  # 1回目：ページ設定・確認・挿入
+    session = FakeSession(requests_=[END_OK, resp(200), resp(200, {"revisionId": "R1"}), resp(200),  # 1回目：ページ設定・確認・挿入
                                      resp(200), resp(200, {"revisionId": "R3", "inlineObjects": {"kix.1": {}}})],  # 2回目
                           gets=[image])
     pub = publisher(session)
@@ -282,14 +287,14 @@ def test_gp_finish_layout_twice_inserts_thumbnail_once():
 def test_gp_inline_image_check_failure_skips_thumbnail_and_completes(failure):
     """再レビュー(A)4：画像の有無の確認だけが失敗したら、画像の追加を見送り、ページ設定は済んだまま完成扱いにする。"""
     image = resp(200, headers={"Content-Type": "image/jpeg"})
-    session = FakeSession(requests_=[resp(200), failure], gets=[image])
+    session = FakeSession(requests_=[END_OK, resp(200), failure], gets=[image])
     assert publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates) is False
-    assert len(session.request_calls) == 2  # ページ設定と確認だけ。挿入はしない
+    assert len(session.request_calls) == 3  # 位置の読み取り・ページ設定・確認だけ。挿入はしない
     assert session.get_calls == []
 
 
 def test_gp_inline_image_check_auth_expired_is_reported():
-    session = FakeSession(token=[TOKEN_OK, resp(400, {"error": "invalid_grant"})], requests_=[resp(200), resp(401)])
+    session = FakeSession(token=[TOKEN_OK, resp(400, {"error": "invalid_grant"})], requests_=[END_OK, resp(200), resp(401)])
     with pytest.raises(GoogleError) as info:
         publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates)
     assert info.value.kind == GoogleError.AUTH_EXPIRED
@@ -373,6 +378,8 @@ class FakeDocs:
         return resp(200, {})
 
     def request(self, method, url, **kwargs):
+        if method == "GET" and kwargs.get("params", {}).get("fields") == "body.content":
+            return END_OK
         if method == "GET":
             data = {"revisionId": f"R{self.revision}"}
             if self.images:
@@ -432,9 +439,9 @@ def test_gp_rereview11_a2_revision_changed_rereads_and_inserts_once():
 
 
 def test_gp_rereview11_a2_no_revision_skips_thumbnail():
-    session = FakeSession(requests_=[resp(200), resp(200, {})], gets=[resp(200, headers={"Content-Type": "image/jpeg"})])
+    session = FakeSession(requests_=[END_OK, resp(200), resp(200, {})], gets=[resp(200, headers={"Content-Type": "image/jpeg"})])
     assert publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates) is False
-    assert len(session.request_calls) == 2  # 版が分からなければ挿入しない
+    assert len(session.request_calls) == 3  # 版が分からなければ挿入しない
 
 
 # --- 再レビュー（youtube:2 の12回目）(A)2：版の競合のときだけ読み直して再送する ---
@@ -442,7 +449,7 @@ def test_gp_rereview11_a2_no_revision_skips_thumbnail():
 def test_gp_rereview12_a2_insert_429_is_sent_once():
     """画像の挿入が 429・Retry-After 3600。版も変わらない。挿入は1回だけで、サムネイルだけの失敗として完成扱い。"""
     image = resp(200, headers={"Content-Type": "image/jpeg"})
-    session = FakeSession(requests_=[resp(200), resp(200, {"revisionId": "R1"}),
+    session = FakeSession(requests_=[END_OK, resp(200), resp(200, {"revisionId": "R1"}),
                                      resp(429, {}, {"Retry-After": "3600"}), resp(200, {"revisionId": "R1"})],
                           gets=[image])
     assert publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates) is False
@@ -453,7 +460,7 @@ def test_gp_rereview12_a2_insert_429_is_sent_once():
 def test_gp_rereview12_a2_insert_4xx_without_revision_change_is_sent_once():
     """4xx で断られても、読み直した版が同じなら版の競合ではないので、同じ挿入を繰り返さない。"""
     image = resp(200, headers={"Content-Type": "image/jpeg"})
-    session = FakeSession(requests_=[resp(200), resp(200, {"revisionId": "R1"}), resp(400),
+    session = FakeSession(requests_=[END_OK, resp(200), resp(200, {"revisionId": "R1"}), resp(400),
                                      resp(200, {"revisionId": "R1"})], gets=[image])
     assert publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates) is False
     inserts = [c for c in session.request_calls if c[0] == "POST" and "writeControl" in c[2].get("json", {})]
@@ -465,7 +472,7 @@ def test_gp_rereview12_a2_insert_4xx_without_revision_change_is_sent_once():
 def test_gp_rereview13_a2_insert_403_with_changing_revision_is_sent_once():
     """挿入は毎回 403、読み直すたびに版が R1 → R2 → R3 と変わる。403 は版の競合ではないので挿入は1回。"""
     image = resp(200, headers={"Content-Type": "image/jpeg"})
-    session = FakeSession(requests_=[resp(200), resp(200, {"revisionId": "R1"}), resp(403),
+    session = FakeSession(requests_=[END_OK, resp(200), resp(200, {"revisionId": "R1"}), resp(403),
                                      resp(200, {"revisionId": "R2"}), resp(403),
                                      resp(200, {"revisionId": "R3"}), resp(403)], gets=[image])
     assert publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates) is False
@@ -476,8 +483,48 @@ def test_gp_rereview13_a2_insert_403_with_changing_revision_is_sent_once():
 def test_gp_rereview13_a2_insert_400_with_changed_revision_is_resent():
     """400 で断られ、読み直した版が変わっていたときだけ（版の競合）挿入し直す。"""
     image = resp(200, headers={"Content-Type": "image/jpeg"})
-    session = FakeSession(requests_=[resp(200), resp(200, {"revisionId": "R1"}), resp(400),
+    session = FakeSession(requests_=[END_OK, resp(200), resp(200, {"revisionId": "R1"}), resp(400),
                                      resp(200, {"revisionId": "R2"}), resp(200)], gets=[image])
     assert publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates) is True
     inserts = [c for c in session.request_calls if c[0] == "POST" and "writeControl" in c[2].get("json", {})]
     assert [c[2]["json"]["writeControl"]["requiredRevisionId"] for c in inserts] == ["R1", "R2"]
+
+
+# --- 2026-11-29 実測：Drive の変換がときどき字体を落とす ---
+
+def test_gp_finish_layout_restores_dropped_font_keeping_bold():
+    """変換で Arial になった並びだけを Noto Sans JP に戻す。太字は 700 のまま（太さを書かないと太字が消える）。表の中も直す。"""
+    arial = {"weightedFontFamily": {"fontFamily": "Arial", "weight": 400}}
+    body = {"body": {"content": [
+        {"paragraph": {"elements": [
+            {"startIndex": 1, "endIndex": 5, "textRun": {"textStyle": dict(arial, bold=True)}},
+            {"startIndex": 5, "endIndex": 9, "textRun": {"textStyle": {"weightedFontFamily": {"fontFamily": "Noto Sans JP"}}}},
+            {"startIndex": 9, "endIndex": 12, "inlineObjectElement": {}},
+        ]}},
+        {"table": {"tableRows": [{"tableCells": [{"content": [{"paragraph": {"elements": [
+            {"startIndex": 20, "endIndex": 25, "textRun": {"textStyle": arial}}]}}]}]}]}},
+    ]}}
+    session = FakeSession(requests_=[resp(200, body), resp(200), resp(200, {"revisionId": "R1"})], gets=[resp(404)])
+    publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates)
+    sent = session.request_calls[1][2]["json"]["requests"]
+    assert "updateDocumentStyle" in sent[0]
+    fixes = [r["updateTextStyle"] for r in sent[1:]]
+    assert [(f["range"]["startIndex"], f["range"]["endIndex"]) for f in fixes] == [(1, 5), (20, 25)]
+    assert fixes[0]["textStyle"] == {"weightedFontFamily": {"fontFamily": "Noto Sans JP", "weight": 700}}
+    assert fixes[1]["textStyle"] == {"weightedFontFamily": {"fontFamily": "Noto Sans JP", "weight": 400}}
+    assert all(f["fields"] == "weightedFontFamily" for f in fixes)
+
+
+def test_gp_finish_layout_no_font_fix_when_font_is_kept():
+    session = FakeSession(requests_=[END_OK, resp(200), resp(200, {"revisionId": "R1"})], gets=[resp(404)])
+    publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates)
+    assert len(session.request_calls[1][2]["json"]["requests"]) == 1  # ページ設定だけ
+
+
+@pytest.mark.parametrize("failure,kind", [(resp(503), GoogleError.TRANSIENT), (resp(403), GoogleError.PERMANENT)])
+def test_gp_finish_layout_end_index_read_failure_is_layout_failure(failure, kind):
+    """位置を読めなければ、ページ設定の失敗と同じに知らせる（仕上げの失敗として数える）。"""
+    session = FakeSession(requests_=[failure])
+    with pytest.raises(GoogleError) as info:
+        publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates)
+    assert info.value.kind == kind

@@ -16,16 +16,34 @@ from docs_worker.models import DocumentDraft, reason_label
 
 # --- 見た目の数値（§5-4） ---
 FONT_FAMILY = "font-family:'Noto Sans JP';"
-BODY_PT = 12
-TABLE_PT = 11
-LINE_HEIGHT = 1.3
-HEADING_PT = {"h1": 21, "h2": 16, "h3": 13, "h4": 13, "h5": 13, "h6": 13}
+BODY_PT = 13  # 2026-11-29 ユーザーの希望で、すべての文字を 1pt 大きくした（元は 12）
+TABLE_PT = 12
+LINE_HEIGHT = 1.5        # 本文（p・li）。スマホで読みやすい行間（2026-11-29 ユーザー確定の「シンプル版」）
+TABLE_LINE_HEIGHT = 1.15  # 表（td・th）。行間の分は字の下に足されるので、セルの上下の余白がそろうよう狭くする
+CODE_LINE_HEIGHT = 1.4   # コードの囲み（pre）
+MUTED_PT = 12            # 付録（動画情報・概要欄・タグ・カテゴリ・処理の記録・文字起こし）の本文
+HEADING_PT = {"h1": 22, "h2": 17, "h3": 14, "h4": 14, "h5": 14, "h6": 14}
+# 見出しの余白（上・下）。見出しを次の段落の頭として読めるよう、上を広く下を狭くする（2026-11-29 ユーザーが見本2で確定）
+HEADING_MARGIN = {"h1": "12pt 0 12pt 0"}
+HEADING_MARGIN_DEFAULT = "18pt 0 10pt 0"
+TEXT_COLOR = "color:#1f2328;"      # 本文（真っ黒より少し柔らかい墨色）
+HEADING_COLOR = "color:#111827;"
+MUTED_COLOR = "color:#57606a;"     # 付録・動画の情報の1行
+CODE_COLOR = "color:#3b4452;"      # コードの囲み（本文と見分けられるよう少しだけ落とす）
+CODE_INDENT = "margin-left:14pt;"  # コードの囲みの字下げ（背景色は Drive の変換で消えるので、字下げで見分ける）
+# 要約の本文と付録の境目。ここから後ろは控えめ（11pt・グレー）にする
+MUTED_MARK = "<!--muted-->"
 TABLE_MAX_WIDTH_PT = 300.0  # iPhone の画面に収まる幅（2026-11-29 ユーザー確定。前は 468pt で右がはみ出した）
 TABLE_BORDER = "border:0.75pt solid #d0d5dd;"  # 薄いグレーの細い線
 TABLE_HEADER_BG = "background-color:#eef1f5;"  # 見出しの行の薄いグレーの背景
 # 表のすぐ後の小さな空の段落（次の文章が表にくっつかないように）
-TABLE_SPACER = '<p style="font-size:6pt;line-height:1.0;margin:0;"></p>'
-CELL_PAD_PT = 5
+TABLE_SPACER = '<p style="font-size:6pt;line-height:1.0;margin:0 0 4pt 0;"></p>'  # 約 10pt
+# 付録の前の横線。Drive は <hr> を次の段落の中に入れるので、横線だけの小さな段落を置き、
+# 続く見出しの上の余白が効くようにする（2026-11-29 実測：見出しの中に入ると、横線と見出しがくっつく）
+SECTION_RULE = '<hr><p style="font-size:2pt;line-height:1.0;margin:0;"></p>'
+CELL_PAD_PT = 7       # セルの左右の余白
+CELL_PAD_TOP_PT = 4   # セルの上の余白
+CELL_PAD_BOTTOM_PT = 2  # セルの下の余白
 HALF_WIDTH_RATIO = 0.52
 THUMBNAIL_NAMES = ("maxresdefault", "sddefault", "hqdefault", "mqdefault")
 
@@ -73,27 +91,49 @@ _MD = _markdown()
 
 # --- 表の列幅（§5-4） ---
 
+_NARROW_CHARS = frozenset("'\".,:;|!ilIjtf()[]{}` ")  # 細い半角の字（Noto Sans JP でおよそ 0.3 字分）
+NARROW_RATIO = 0.3
+DIGIT_RATIO = 0.56
+
+
 def text_width_pt(text, size: float) -> float:
-    """文字幅の見積もり（全角1文字＝文字の大きさ、半角1文字＝その 0.52倍）。"""
-    return sum(size * (1.0 if unicodedata.east_asian_width(c) in "WF" else HALF_WIDTH_RATIO) for c in str(text))
+    """文字幅の見積もり（全角1文字＝文字の大きさ、半角は字の種類ごと。2026-11-29 に PDF で実測して合わせた）。"""
+    total = 0.0
+    for c in str(text):
+        if unicodedata.east_asian_width(c) in "WF":
+            total += size
+        elif c in _NARROW_CHARS:
+            total += size * NARROW_RATIO
+        elif c.isdigit():
+            total += size * DIGIT_RATIO
+        else:
+            total += size * HALF_WIDTH_RATIO
+    return total
 
 
 def column_widths(columns: list[list[str]], size: float = TABLE_PT) -> list[float]:
-    """列ごとの幅。左の列は項目名の一番長い幅、ほかの列は中身の幅。合計 300pt を超える分は右の列を縮める（左は上限の半分まで）。"""
+    """列ごとの幅。どの列も中身の幅（一番長いセル）を基本にし、合計が 300pt を超えるときは、
+    長い列から順に同じ幅まで縮める（短い数字や項目名の列は縮めない。2026-11-29 実測で「000000012 / 3」と
+    短い数字が折り返したため、一律の割合で縮める方法から変えた）。"""
     natural = [max((text_width_pt(c, size) for c in col), default=0) + 2 * CELL_PAD_PT + 4 for col in columns]
     if sum(natural) <= TABLE_MAX_WIDTH_PT:
         return natural
-    widths = list(natural)
-    widths[0] = min(widths[0], TABLE_MAX_WIDTH_PT / 2)
-    rest_natural = sum(natural[1:])
-    room = TABLE_MAX_WIDTH_PT - widths[0]
-    if rest_natural > 0:
-        widths[1:] = [w * room / rest_natural if rest_natural > room else w for w in natural[1:]]
-    return widths
+    # 水位を決める：min(自然な幅, 水位) の合計が上限になる水位
+    remaining, count = TABLE_MAX_WIDTH_PT, len(natural)
+    for width in sorted(natural):
+        level = remaining / count
+        if width <= level:
+            remaining -= width
+            count -= 1
+        else:
+            return [min(w, level) for w in natural]
+    return natural
 
 
 def _cell_style(width: float) -> str:
-    return f"width:{width:.0f}pt;padding:2pt {CELL_PAD_PT}pt;"
+    # 上を下より 2pt 多くする。Drive はセルの余白を段落の前後にも重ね、行間の分を字の下に足すため、
+    # 同じ値だと字が上に寄る（2026-11-29 に PDF を画素で測り、上 4pt・下 2pt で上下とも約 7.5pt にそろった）
+    return f"width:{width:.0f}pt;padding:{CELL_PAD_TOP_PT}pt {CELL_PAD_PT}pt {CELL_PAD_BOTTOM_PT}pt {CELL_PAD_PT}pt;"
 
 
 def _table(rows: list[tuple[str, object]], header=("項目", "内容")) -> str:
@@ -105,6 +145,20 @@ def _table(rows: list[tuple[str, object]], header=("項目", "内容")) -> str:
                    for k, v in zip(keys[1:], values[1:]))
     return (f'<table><tr><th style="{s0}">{_esc(header[0])}</th><th style="{s1}">{_esc(header[1])}</th></tr>'
             f"{body}</table>")
+
+
+_LEFTOVER_BOLD_RE = re.compile(r"\*\*([^*<>\n]+?)\*\*")
+_CODE_SPAN_RE = re.compile(r"(<pre.*?</pre>|<code.*?</code>)", re.S)
+
+
+def _fix_cjk_bold(html_text: str) -> str:
+    """日本語の文の中で太字にならずに残った **…** を太字にする（コードの中は変えない）。
+
+    CommonMark では、閉じの ** の直前が「」」などの記号で直後が「を」などの文字だと、太字の終わりと見なされない。
+    変換後の HTML に記号のまま残った ** だけを拾うので、正しく太字になった部分には影響しない。
+    """
+    parts = _CODE_SPAN_RE.split(html_text)
+    return "".join(part if i % 2 else _LEFTOVER_BOLD_RE.sub(r"<strong>\1</strong>", part) for i, part in enumerate(parts))
 
 
 def render_markdown(text: str) -> str:
@@ -135,7 +189,7 @@ def render_markdown(text: str) -> str:
             existing = tokens[idx].attrGet("style") or ""
             tokens[idx].attrSet("style", _cell_style(widths[c]) + existing)
         i = j + 1
-    html_out = _MD.renderer.render(tokens, _MD.options, {})
+    html_out = _fix_cjk_bold(_MD.renderer.render(tokens, _MD.options, {}))
     # 表の中のタグの間の改行を取る（Drive が見出しの行の最後の欄に空の1行として取り込むため。E2E-07 で実測）
     return re.sub(r"<table>.*?</table>", lambda m: re.sub(r">\s+<", "><", m.group(0)), html_out, flags=re.S)
 
@@ -195,11 +249,11 @@ def document_name(meta: dict, video_id: str, prefix: str = "") -> str:
 
 
 def _head_lines(meta: dict) -> str:
-    lines = []
-    for label, key in (("チャンネル", "channel_name"), ("投稿日", "upload_date"), ("長さ", "duration_string")):
-        if meta.get(key):
-            lines.append(f"<p>{_bold(label)}：{_esc(meta.get(key))}</p>")
-    return "".join(lines)
+    """チャンネル・投稿日・長さを、題名の下のグレーの1行にまとめる（例「サプー ・ 2021-03-02 ・ 6:53」）。"""
+    parts = [_esc(meta.get(key)) for key in ("channel_name", "upload_date", "duration_string") if meta.get(key)]
+    if not parts:
+        return ""
+    return f'<p style="font-size:{MUTED_PT}pt;{MUTED_COLOR}">' + " ・ ".join(parts) + "</p>"
 
 
 def _int_text(value) -> str:
@@ -250,16 +304,23 @@ def _metadata_sections(meta: dict, video_id: str, with_caption: bool) -> str:
 
 # --- 見た目の適用（見本 A12W と同じ書き方） ---
 
-def apply_styles(body: str) -> str:
-    # pre（AI の要約のコードの囲み）も本文と同じにする。Drive は pre・code を Courier・行間なしに変換するため（E2E-07 で実測）
-    sizes = {"p": BODY_PT, "li": BODY_PT, "pre": BODY_PT, "td": TABLE_PT, "th": TABLE_PT, **HEADING_PT}
+def apply_styles(body: str, muted: bool = False) -> str:
+    """見た目を付ける。muted は付録（11pt・グレー）。"""
+    # pre（AI の要約のコードの囲み）も本文と同じ字体にする。Drive は pre・code を Courier・行間なしに変換するため（E2E-07 で実測）
+    text_pt = MUTED_PT if muted else BODY_PT
+    color = MUTED_COLOR if muted else TEXT_COLOR
+    sizes = {"p": text_pt, "li": text_pt, "pre": text_pt, "td": TABLE_PT, "th": TABLE_PT, **HEADING_PT}
     for tag, size in sizes.items():
-        if tag in ("p", "li", "pre"):
-            extra = f"line-height:{LINE_HEIGHT};margin:0 0 6pt 0;"
+        if tag in ("p", "li"):
+            extra = f"line-height:{LINE_HEIGHT};margin:0 0 6pt 0;{color}"
+        elif tag == "pre":
+            # 背景色は Drive の変換で消えるので付けない（2026-11-29 実測）
+            extra = f"line-height:{CODE_LINE_HEIGHT};margin:0 0 6pt 0;{CODE_INDENT}{CODE_COLOR if not muted else color}"
         elif tag in ("td", "th"):
-            extra = f"line-height:{LINE_HEIGHT};"
+            extra = f"line-height:{TABLE_LINE_HEIGHT};{color}"
         else:
-            extra = "margin:12pt 0 4pt 0;"
+            # 見出しの下線は付けない（Drive が次の段落の頭の横線に変え、表の前に空の段落を作るため。2026-11-29 実測）
+            extra = f"margin:{HEADING_MARGIN.get(tag, HEADING_MARGIN_DEFAULT)};{HEADING_COLOR}"
         bold = "font-weight:bold;" if tag.startswith("h") or tag == "th" else ""
         table_look = TABLE_BORDER + (TABLE_HEADER_BG if tag == "th" else "") if tag in ("td", "th") else ""
         add = f"font-size:{size}pt;{extra}{FONT_FAMILY}{bold}{table_look}"
@@ -274,7 +335,15 @@ def apply_styles(body: str) -> str:
 
 def _wrap(title: str, body: str) -> str:
     return (f'<!DOCTYPE html><html><head><meta charset="UTF-8"><title>{_esc(title)}</title></head>'
-            f"<body>{apply_styles(body)}</body></html>")
+            f"<body>{_styled(body)}</body></html>")
+
+
+def _styled(body: str) -> str:
+    """MUTED_MARK より前は本文の見た目、後ろは付録の見た目（11pt・グレー）にする。境目には横線を入れる。"""
+    main, mark, rest = body.partition(MUTED_MARK)
+    if not mark:
+        return apply_styles(body)
+    return apply_styles(main) + SECTION_RULE + apply_styles(rest, muted=True)
 
 
 # --- 外から使う操作 ---
@@ -298,7 +367,7 @@ def build_summary_document(caption: dict, summary: dict, record: dict, video_id:
                 f"{_esc(title)}</a></li><li>概要：{_esc(summary.get('overview'))}</li></ul>"
                 f"<h3>YouTube時間指定リンクリスト</h3>{_chapters_html(summary.get('chapters') or [], video_id, duration)}")
     body = (f"<h1>{_esc(title)}</h1>{_head_lines(caption)}{render_markdown(summary.get('summary_markdown') or '')}"
-            f"{appendix}{_metadata_sections(caption, video_id, with_caption=True)}"
+            f"{appendix}{MUTED_MARK}{_metadata_sections(caption, video_id, with_caption=True)}"
             f"<h2>処理の記録</h2>{_table(proc_rows)}<h2>文字起こし</h2>{_transcript(caption.get('transcript'))}")
     return DocumentDraft(name=document_name(caption, video_id), html=_wrap(title, body), video_id=video_id,
                          thumbnail_candidates=thumbnail_candidates(video_id))
@@ -336,6 +405,7 @@ def build_failure_document(caption_or_none: dict | None, failure_history: list[d
             f"<p>{_bold('⚠ ' + _esc(notice))}</p>"
             f"<p>理由：{_esc(reason_label(code))}（{_esc(code or '不明')}）</p>"
             f"<p>失敗した日時：{_esc(_failure_times(failure_history, stage))}</p>")
+    body += MUTED_MARK
     if meta:
         body += _metadata_sections(meta, video_id, with_caption=kind == DocKind.SUMMARY_FAILED)
     if kind == DocKind.SUMMARY_FAILED:

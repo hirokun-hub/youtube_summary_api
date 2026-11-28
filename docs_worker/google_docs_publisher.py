@@ -19,6 +19,7 @@ from docs_worker.models import DocumentDraft, FoundFile, SearchResult, parse_ret
 logger = logging.getLogger(__name__)
 
 GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
+DOCUMENT_FONT = "Noto Sans JP"  # 文書の字体（設計書 §5-4）
 THUMBNAIL_WIDTH_PT = 540
 TOKEN_TIMEOUT = (10, 30)
 CREATE_TIMEOUT = (10, 120)
@@ -87,6 +88,19 @@ def _search_query(job_id: str) -> str:
     if not _JOB_ID_RE.fullmatch(job_id or ""):
         raise ValueError("job_id の形が正しくありません")
     return f"appProperties has {{ key='job_id' and value='{job_id}' }} and trashed = false"
+
+
+def _text_runs(content: list) -> list[dict]:
+    """本文（表の中も含む）の文字の並び（textRun を持つ要素）を、順にすべて返す。"""
+    runs = []
+    for element in content or []:
+        for item in (element.get("paragraph") or {}).get("elements") or []:
+            if "textRun" in item:
+                runs.append(item)
+        for row in (element.get("table") or {}).get("tableRows") or []:
+            for cell in row.get("tableCells") or []:
+                runs.extend(_text_runs(cell.get("content")))
+    return runs
 
 
 class GoogleDocsPublisher:
@@ -205,6 +219,41 @@ class GoogleDocsPublisher:
         if response.status_code != 200:
             raise classify_docs_error(response)
 
+    def _font_fix_requests(self, document_id: str) -> list[dict]:
+        """字体が Noto Sans JP でない文字の並びを、太さを保ったまま Noto Sans JP に戻す要求を作る。
+
+        太さを書かずに字体だけを指定すると、太さが 400 に戻って太字が消える（2026-11-29 実測）ので、
+        太字の並びは 700 で指定する。読めなければページ設定の失敗と同じに扱う。
+        """
+        url = f"{self._docs}/documents/{document_id}"
+        try:
+            response = self._send("GET", url, params={"fields": "body.content"}, timeout=API_TIMEOUT)
+        except requests.RequestException:
+            raise GoogleError(GoogleError.TRANSIENT, None, "network") from None
+        if response.status_code != 200:
+            raise classify_docs_error(response)
+        try:
+            content = ((response.json() or {}).get("body") or {}).get("content") or []
+        except (ValueError, AttributeError):
+            raise GoogleError(GoogleError.TRANSIENT, response.status_code, "invalid_json") from None
+        fixes = []
+        for run in _text_runs(content):
+            style = run.get("textRun", {}).get("textStyle") or {}
+            family = (style.get("weightedFontFamily") or {}).get("fontFamily")
+            if family == DOCUMENT_FONT or run.get("startIndex") is None or run.get("endIndex") is None:
+                continue
+            weight = (style.get("weightedFontFamily") or {}).get("weight") or 400
+            if style.get("bold"):
+                weight = max(weight, 700)
+            fixes.append({"updateTextStyle": {
+                "range": {"startIndex": run["startIndex"], "endIndex": run["endIndex"]},
+                "textStyle": {"weightedFontFamily": {"fontFamily": DOCUMENT_FONT, "weight": weight}},
+                "fields": "weightedFontFamily",
+            }})
+        if fixes:
+            logger.warning("Drive の変換で字体が落ちていたので指定し直します（%d 箇所）", len(fixes))
+        return fixes
+
     def _image_state(self, document_id: str) -> tuple[bool, str | None]:
         """文書にもう画像が入っているかと、確かめた時点の文書の版（revisionId）を返す。
 
@@ -239,12 +288,15 @@ class GoogleDocsPublisher:
 
         ページ設定の失敗は GoogleError で知らせる。サムネイルだけの失敗は知らせず、False を返す（完成扱い）。
         """
-        self._docs_batch_update(document_id, [{
+        # Drive の HTML の変換は、ときどき字体の指定（Noto Sans JP）を丸ごと落として Arial にする
+        # （2026-11-29 実測：29本中4本。大きさ・太字・行間・色は残る）。落ちた部分だけ、ページ設定と同じ更新で指定し直す
+        requests_body = [{
             "updateDocumentStyle": {
                 "documentStyle": {"documentFormat": {"documentMode": "PAGELESS"}},
                 "fields": "documentFormat",
             }
-        }])
+        }] + self._font_fix_requests(document_id)
+        self._docs_batch_update(document_id, requests_body)
         # 同じ文書へ2回呼ばれても画像は1枚だけにする（ページ設定は何度行っても同じ結果）。
         # 画像の有無を確かめた版を条件に挿入するので、前の挿入が遅れて反映されても、どちらか一方しか入らない
         thumbnail = None

@@ -71,20 +71,31 @@ def _check_document(job: dict, info: dict) -> list[str]:
     assert headings[-1] == "文字起こし"
     printed.append(f"見出し: {headings}")
 
-    # 本文 12pt・Noto Sans JP・行間 130%
-    body_runs = []
-    for p in paragraphs:
-        if p.get("paragraphStyle", {}).get("namedStyleType", "NORMAL_TEXT") != "NORMAL_TEXT":
+    # 本文（横線の前）13pt・行間 150%（コードの囲みは 140%）、付録（横線の後ろ）12pt・行間 150%。字体はすべて Noto Sans JP
+    # （2026-11-29 ユーザー確定のシンプル版。題名の下の「チャンネル ・ 投稿日 ・ 長さ」の1行は 12pt のグレー）
+    rule_at = [n for n, p in enumerate(paragraphs) if any("horizontalRule" in e for e in p["elements"])]
+    assert len(rule_at) == 1, "要約の本文と付録の境目の横線が1本ではありません"
+    main_runs, muted_runs = [], []
+    for n, p in enumerate(paragraphs):
+        if p.get("paragraphStyle", {}).get("namedStyleType", "NORMAL_TEXT") != "NORMAL_TEXT" or not _text(p).strip():
             continue
-        if not _text(p).strip():
-            continue
-        assert round(p["paragraphStyle"].get("lineSpacing", 0)) == 130, p["paragraphStyle"]
-        body_runs += [e["textRun"] for e in p["elements"] if "textRun" in e and e["textRun"]["content"].strip()]
-    assert body_runs
-    sizes = {r.get("textStyle", {}).get("fontSize", {}).get("magnitude") for r in body_runs}
-    fonts = {r.get("textStyle", {}).get("weightedFontFamily", {}).get("fontFamily") for r in body_runs}
-    assert sizes == {12}, sizes
+        runs = [e["textRun"] for e in p["elements"] if "textRun" in e and e["textRun"]["content"].strip()]
+        spacing = round(p["paragraphStyle"].get("lineSpacing", 0))
+        if n < rule_at[0]:
+            assert spacing in (150, 140), p["paragraphStyle"]
+            main_runs += runs
+        else:
+            assert spacing == 150, p["paragraphStyle"]
+            muted_runs += runs
+    assert main_runs and muted_runs
+    main_sizes = {r.get("textStyle", {}).get("fontSize", {}).get("magnitude") for r in main_runs}
+    muted_sizes = {r.get("textStyle", {}).get("fontSize", {}).get("magnitude") for r in muted_runs}
+    fonts = {r.get("textStyle", {}).get("weightedFontFamily", {}).get("fontFamily") for r in main_runs + muted_runs}
+    assert main_sizes <= {13, 12} and 13 in main_sizes, main_sizes  # 11 は題名の下の1行だけ
+    assert sum(r.get("textStyle", {}).get("fontSize", {}).get("magnitude") == 12 for r in main_runs) <= 1
+    assert muted_sizes == {12}, muted_sizes
     assert fonts == {"Noto Sans JP"}, fonts
+    printed.append(f"本文 {sorted(main_sizes)}pt・付録 {sorted(muted_sizes)}pt・字体 {fonts}")
 
     # 表の列幅（合計 300pt 以下・左の列は 150pt 以下）と見た目（薄いグレーの線・見出しの行の背景）と処理の記録
     tables = [e["table"] for e in doc["body"]["content"] if "table" in e]
