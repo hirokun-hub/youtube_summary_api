@@ -1,5 +1,6 @@
 """設計書001 step 5-1: document_builder（名前・並び・見た目の数値・列幅・時間リンク・安全）。"""
 
+import math
 import re
 
 import pytest
@@ -182,8 +183,8 @@ def test_db_column_widths_keeps_short_columns_and_shrinks_long_one():
     columns = [["目的", "先頭をゼロで埋め、全体を10文字にする"], ["書き方の例", "f'{123:010}'"], ["表示結果", "0000000123"]]
     natural = [max(db.text_width_pt(c, 12) for c in col) + 2 * 7 + 4 for col in columns]
     widths = db.column_widths(columns)
-    assert sum(widths) == pytest.approx(300)
-    assert widths[1] == pytest.approx(natural[1]) and widths[2] == pytest.approx(natural[2])
+    assert 300 - len(widths) < sum(widths) <= 300  # 出力は切り捨ての整数
+    assert widths[1] == math.floor(natural[1]) and widths[2] == math.floor(natural[2])
     assert widths[0] < natural[0]
 
 
@@ -224,14 +225,13 @@ def test_db_table_widths(doc):
     assert len(tables) == 3  # 要約の中の表・動画情報・処理の記録
     for table in tables:
         widths = _table_widths(table)
-        assert sum(widths) <= 301  # 300pt（四捨五入の分だけ余裕。iPhone の画面に収まる幅）
-        assert widths[0] <= 150
+        assert sum(widths) <= 300  # iPhone の画面に収まる幅。出力は切り捨ての整数なので余裕は要らない
         # 上を下より 2pt 多く（Drive の余白の重なりを PDF で測ってそろえた値）
         assert "padding:4pt 7pt 2pt 7pt;" in table
     # 左の列は項目名の一番長い幅に合わせる（「字幕API 本日消費units」）
     proc = tables[2]
     expected_left = db.text_width_pt("字幕API 本日消費units", 12) + 2 * 7 + 4
-    assert _table_widths(proc)[0] == round(expected_left)
+    assert _table_widths(proc)[0] == math.floor(expected_left)
 
 
 def test_db_column_widths_cap():
@@ -330,3 +330,36 @@ def test_db_summary_failed_has_transcript_but_no_summary():
     assert ">文字起こし<" in body and "こんにちは" in body
     assert "結論" not in body and "YouTube時間指定リンクリスト" not in body
     assert "11/28 10:00・11/28 10:05" in body
+
+
+# --- 2026-11-29 再レビュー（youtube:2・d1f9d15）---
+
+def test_db_cjk_bold_fix_does_not_touch_link_url():
+    """太字の補正は本文の文字だけに効かせる。リンク先の URL の中の ** は変えない。"""
+    html_out = db.render_markdown("[リンク](https://example.com/a**b**c) を見る")
+    assert 'href="https://example.com/a**b**c"' in html_out
+    assert "<strong>" not in html_out
+
+
+def test_db_table_whitespace_removal_keeps_space_between_inline_tags():
+    """表の改行の除去は、行・セルなどの構造のタグの間だけ。別々に太字にした New と York の間の空白は1つ残す。"""
+    html_out = db.render_markdown("| 都市 |\n|---|\n| **New** **York** |")
+    assert "<strong>New</strong> <strong>York</strong>" in html_out
+    table = re.search(r"<table>.*?</table>", html_out, re.S).group(0)
+    assert not re.search(r"</?(?:table|thead|tbody|tr|th|td)\b[^>]*>\s+<", table)
+
+
+def test_db_column_widths_rounded_total_within_cap_for_eight_columns():
+    """同じ幅の8列でも、出力する整数の幅の合計が 300pt を超えない（丸めで 38×8=304 にならない）。"""
+    widths = db.column_widths([["あああ"]] * 8)
+    assert all(isinstance(w, int) for w in widths)
+    assert sum(widths) <= 300
+    body = db.render_markdown("|" + "|".join(["あああ"] * 8) + "|\n|" + "|".join(["---"] * 8) + "|\n|" + "|".join(["い"] * 8) + "|")
+    assert sum(int(w) for w in re.findall(r"width:(\d+)pt", re.search(r"<tr>.*?</tr>", body, re.S).group(0))) <= 300
+
+
+def test_db_column_widths_long_left_label_follows_content():
+    """左に長い項目名がある2列は、§5-4 のとおり中身に合わせる（左の列だけの上限は無い）。合計は 300pt 以下。"""
+    widths = db.column_widths([["項目", "とても長い項目名のとても長い項目名"], ["値", "1"]])
+    assert widths[0] > widths[1]
+    assert sum(widths) <= 300

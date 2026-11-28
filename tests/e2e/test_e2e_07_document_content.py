@@ -29,6 +29,24 @@ def _paragraphs(doc: dict):
             yield element["paragraph"]
 
 
+def _all_text_runs(doc: dict) -> list[dict]:
+    """見出し・本文・表の中の、空白でない文字の並び（textRun）をすべて返す。"""
+    runs = []
+
+    def walk(content):
+        for element in content:
+            for item in (element.get("paragraph") or {}).get("elements", []):
+                run = item.get("textRun")
+                if run and run.get("content", "").strip():
+                    runs.append(run)
+            for row in (element.get("table") or {}).get("tableRows", []):
+                for cell in row.get("tableCells", []):
+                    walk(cell.get("content", []))
+
+    walk(doc["body"]["content"])
+    return runs
+
+
 def _table_cells(table: dict) -> list[list[str]]:
     rows = []
     for row in table["tableRows"]:
@@ -97,21 +115,23 @@ def _check_document(job: dict, info: dict) -> list[str]:
     assert main_runs and muted_runs
     main_sizes = {r.get("textStyle", {}).get("fontSize", {}).get("magnitude") for r in main_runs}
     muted_sizes = {r.get("textStyle", {}).get("fontSize", {}).get("magnitude") for r in muted_runs}
-    fonts = {r.get("textStyle", {}).get("weightedFontFamily", {}).get("fontFamily") for r in main_runs + muted_runs}
-    assert main_sizes <= {13, 12} and 13 in main_sizes, main_sizes  # 11 は題名の下の1行だけ
+    assert main_sizes <= {13, 12} and 13 in main_sizes, main_sizes  # 12 は題名の下の1行だけ
     assert sum(r.get("textStyle", {}).get("fontSize", {}).get("magnitude") == 12 for r in main_runs) <= 1
     assert muted_sizes == {12}, muted_sizes
+    # 字体は、見出し・本文・表の中のすべての空白でない文字が Noto Sans JP（Drive の変換が落とすことがあるため。仕上げで戻す）
+    fonts = {r.get("textStyle", {}).get("weightedFontFamily", {}).get("fontFamily") for r in _all_text_runs(doc)}
     assert fonts == {"Noto Sans JP"}, fonts
     printed.append(f"本文 {sorted(main_sizes)}pt・付録 {sorted(muted_sizes)}pt・字体 {fonts}")
 
-    # 表の列幅（合計 300pt 以下・左の列は 150pt 以下）と見た目（薄いグレーの線・見出しの行の背景）と処理の記録
+    # 表の列幅（合計 300pt 以下。§5-4 のとおり列ごとの上限は無い）と見た目（薄いグレーの線・見出しの行の背景）と処理の記録
     tables = [e["table"] for e in doc["body"]["content"] if "table" in e]
     assert tables
     for table in tables:
         columns = table.get("tableStyle", {}).get("tableColumnProperties", [])
         widths = [c.get("width", {}).get("magnitude") for c in columns]
         # 上限は 300pt（2026-11-29 に 468pt から変更。iPhone の画面に収まる幅）。四捨五入の分だけ余裕
-        assert None not in widths and sum(widths) <= 301 and widths[0] <= 150, widths
+        # 上限は 300pt（2026-11-29 に 468pt から変更。iPhone の画面に収まる幅）。出力は切り捨ての整数
+        assert None not in widths and sum(widths) <= 300, widths
         header_cells = table["tableRows"][0]["tableCells"]
         for cell in header_cells:
             style = cell["tableCellStyle"]

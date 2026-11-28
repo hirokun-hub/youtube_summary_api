@@ -5,6 +5,7 @@
 """
 
 import html
+import math
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -111,10 +112,15 @@ def text_width_pt(text, size: float) -> float:
     return total
 
 
-def column_widths(columns: list[list[str]], size: float = TABLE_PT) -> list[float]:
+def column_widths(columns: list[list[str]], size: float = TABLE_PT) -> list[int]:
     """列ごとの幅。どの列も中身の幅（一番長いセル）を基本にし、合計が 300pt を超えるときは、
     長い列から順に同じ幅まで縮める（短い数字や項目名の列は縮めない。2026-11-29 実測で「000000012 / 3」と
     短い数字が折り返したため、一律の割合で縮める方法から変えた）。"""
+    # 出力するのは整数の pt。切り捨てるので、出力する幅の合計も 300pt を超えない（丸めると 38×8=304 になった）
+    return [math.floor(w) for w in _column_widths_float(columns, size)]
+
+
+def _column_widths_float(columns: list[list[str]], size: float) -> list[float]:
     natural = [max((text_width_pt(c, size) for c in col), default=0) + 2 * CELL_PAD_PT + 4 for col in columns]
     if sum(natural) <= TABLE_MAX_WIDTH_PT:
         return natural
@@ -130,10 +136,10 @@ def column_widths(columns: list[list[str]], size: float = TABLE_PT) -> list[floa
     return natural
 
 
-def _cell_style(width: float) -> str:
+def _cell_style(width: int) -> str:
     # 上を下より 2pt 多くする。Drive はセルの余白を段落の前後にも重ね、行間の分を字の下に足すため、
     # 同じ値だと字が上に寄る（2026-11-29 に PDF を画素で測り、上 4pt・下 2pt で上下とも約 7.5pt にそろった）
-    return f"width:{width:.0f}pt;padding:{CELL_PAD_TOP_PT}pt {CELL_PAD_PT}pt {CELL_PAD_BOTTOM_PT}pt {CELL_PAD_PT}pt;"
+    return f"width:{width}pt;padding:{CELL_PAD_TOP_PT}pt {CELL_PAD_PT}pt {CELL_PAD_BOTTOM_PT}pt {CELL_PAD_PT}pt;"
 
 
 def _table(rows: list[tuple[str, object]], header=("項目", "内容")) -> str:
@@ -148,7 +154,8 @@ def _table(rows: list[tuple[str, object]], header=("項目", "内容")) -> str:
 
 
 _LEFTOVER_BOLD_RE = re.compile(r"\*\*([^*<>\n]+?)\*\*")
-_CODE_SPAN_RE = re.compile(r"(<pre.*?</pre>|<code.*?</code>)", re.S)
+# コードの中と、タグそのもの（属性の中の URL など）は変えない。残りの「文字の部分」だけを補正する
+_CODE_OR_TAG_RE = re.compile(r"(<pre.*?</pre>|<code.*?</code>|<[^>]*>)", re.S)
 
 
 def _fix_cjk_bold(html_text: str) -> str:
@@ -157,8 +164,13 @@ def _fix_cjk_bold(html_text: str) -> str:
     CommonMark では、閉じの ** の直前が「」」などの記号で直後が「を」などの文字だと、太字の終わりと見なされない。
     変換後の HTML に記号のまま残った ** だけを拾うので、正しく太字になった部分には影響しない。
     """
-    parts = _CODE_SPAN_RE.split(html_text)
+    parts = _CODE_OR_TAG_RE.split(html_text)
     return "".join(part if i % 2 else _LEFTOVER_BOLD_RE.sub(r"<strong>\1</strong>", part) for i, part in enumerate(parts))
+
+
+_TABLE_TAGS = r"(?:table|thead|tbody|tr|th|td)"
+# 構造のタグの直前か直後にある空白（ただし両側が構造のタグのときだけ。セルの中の文字の間は含まない）
+_STRUCTURE_GAP_RE = re.compile(rf"(</?{_TABLE_TAGS}\b[^>]*>)\s+(?=</?{_TABLE_TAGS}\b)")
 
 
 def render_markdown(text: str) -> str:
@@ -190,8 +202,9 @@ def render_markdown(text: str) -> str:
             tokens[idx].attrSet("style", _cell_style(widths[c]) + existing)
         i = j + 1
     html_out = _fix_cjk_bold(_MD.renderer.render(tokens, _MD.options, {}))
-    # 表の中のタグの間の改行を取る（Drive が見出しの行の最後の欄に空の1行として取り込むため。E2E-07 で実測）
-    return re.sub(r"<table>.*?</table>", lambda m: re.sub(r">\s+<", "><", m.group(0)), html_out, flags=re.S)
+    # 表の行・セルなどの構造のタグの間の改行を取る（Drive が見出しの行の最後の欄に空の1行として取り込むため。E2E-07 で実測）。
+    # セルの中の文字の間（別々に太字にした New と York の間の空白など）は変えない
+    return re.sub(r"<table>.*?</table>", lambda m: _STRUCTURE_GAP_RE.sub(r"\1", m.group(0)), html_out, flags=re.S)
 
 
 # --- 時間指定リンク（§5-4） ---
