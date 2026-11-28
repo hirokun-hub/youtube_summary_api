@@ -245,9 +245,10 @@ def _metadata_sections(meta: dict, video_id: str, with_caption: bool) -> str:
 # --- 見た目の適用（見本 A12W と同じ書き方） ---
 
 def apply_styles(body: str) -> str:
-    sizes = {"p": BODY_PT, "li": BODY_PT, "td": TABLE_PT, "th": TABLE_PT, **HEADING_PT}
+    # pre（AI の要約のコードの囲み）も本文と同じにする。Drive は pre・code を Courier・行間なしに変換するため（E2E-07 で実測）
+    sizes = {"p": BODY_PT, "li": BODY_PT, "pre": BODY_PT, "td": TABLE_PT, "th": TABLE_PT, **HEADING_PT}
     for tag, size in sizes.items():
-        if tag in ("p", "li"):
+        if tag in ("p", "li", "pre"):
             extra = f"line-height:{LINE_HEIGHT};margin:0 0 6pt 0;"
         elif tag in ("td", "th"):
             extra = f"line-height:{LINE_HEIGHT};"
@@ -259,6 +260,7 @@ def apply_styles(body: str) -> str:
         body = re.sub(rf"<{tag}(?=[>])", f'<{tag} style="{add}"', body)
     body = body.replace("<strong>", f'<span style="font-weight:bold;{FONT_FAMILY}">').replace("</strong>", "</span>")
     body = body.replace('<span style="font-weight:bold">', f'<span style="font-weight:bold;{FONT_FAMILY}">')
+    body = re.sub(r"<code(?=[ >])", f'<code style="{FONT_FAMILY}"', body)
     return body
 
 

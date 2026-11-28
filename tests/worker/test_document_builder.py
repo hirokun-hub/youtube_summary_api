@@ -101,6 +101,21 @@ def test_db_style_numbers(doc):
     assert "<span style=\"font-weight:bold;font-family:'Noto Sans JP';\">大事な点</span>" in body
 
 
+def test_db_code_block_and_inline_code_use_body_style():
+    """AI の要約にコードの囲み（```）や `コード` があっても、本文と同じ見た目にする（§5-4。E2E-07 で Courier・行間なしを実測）。"""
+    summary = dict(SUMMARY, summary_markdown="## 例\n\n```python\nx = '山田'\nprint(x)\n```\n\n本文の `x` です。")
+    body = _body(db.build_summary_document(CAPTION, summary, RECORD, VID))
+    pres = re.findall(r"<pre[ >][^>]*>", body)
+    assert pres
+    for pre in pres:
+        assert "font-size:12pt;line-height:1.3;margin:0 0 6pt 0;font-family:'Noto Sans JP';" in pre
+    codes = re.findall(r"<code[ >][^>]*>", body)
+    assert len(codes) == 2
+    for code in codes:
+        assert "font-family:'Noto Sans JP';" in code
+    assert "x = &#x27;山田&#x27;" in body or "x = &#39;山田&#39;" in body or "x = '山田'" in body
+
+
 # --- 表の列幅 ---
 
 def _table_widths(table_html):
