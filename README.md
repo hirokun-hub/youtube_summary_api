@@ -351,11 +351,14 @@ WORKER_SECRETS_DIR=/home/hirok/.config/youtube-docs-worker/secrets
 1Password の項目名に「(」があると `op://` の参照に名前を使えないので、項目の ID で書きます。
 
 ```bash
-D=/home/hirok/.config/youtube-docs-worker/secrets
 ai-vault run --why "YouTube Docs Workerの秘密をWSL2へ置く" \
   --env 'X=op://ai-vault/<項目ID>/<欄>' \
-  -- sh -c "printf %s \"\$X\" | ssh wsl-sh 'umask 077; cat > $D/<secrets名> && chmod 600 $D/<secrets名>'"
+  -- sh -c 'printf "%s\n__END__\n" "$X" | ssh wsl-sh "~/Development/youtube_summary_api/scripts/receive_worker_secret.sh <secrets名>"'
 ```
+
+受け取り側の `scripts/receive_worker_secret.sh` は、いったん同じフォルダの一時ファイルに受け、最後の `__END__` まで届いたことと、
+値が空でない1行であることを確かめてから置き換えます。入力が空・途中で切れた・値が空のときは、既存のファイルを1バイトも変えずに失敗で終わります
+（直接 `cat >` で書くと、送る側の失敗で空のファイルになり、worker が起動を止めるため）。
 
 | secrets名 | 1Password の項目（ID） | 欄 |
 |---|---|---|
@@ -368,8 +371,19 @@ ai-vault run --why "YouTube Docs Workerの秘密をWSL2へ置く" \
 
 ### 起動・停止
 
+全体を起動するとき（初回・PC を入れ直したときなど）と、worker だけを反映するとき（worker のコードを直したとき）で使い分けます。
+全体の起動は api のコンテナも作り直すことがあり、そのあいだ字幕 API が数秒止まります（2026-11-29 の初回反映で実測）。
+worker の直しの反映には、api に触れない `--no-deps worker` を使います。
+
 ```bash
-docker compose -f docker-compose.yml -f compose.worker.yml up -d --build   # api と worker を起動
+# 全体を起動（api と worker）
+docker compose -f docker-compose.yml -f compose.worker.yml up -d --build
+
+# worker だけを反映（api は作り直さない。前後で api のコンテナ ID が同じことを確かめる）
+docker compose -f docker-compose.yml -f compose.worker.yml ps -q api            # 反映の前の ID
+docker compose -f docker-compose.yml -f compose.worker.yml up -d --build --no-deps worker
+docker compose -f docker-compose.yml -f compose.worker.yml ps -q api            # 反映の後の ID（同じであること）
+
 docker compose -f docker-compose.yml -f compose.worker.yml ps -a           # 状態
 docker compose -f docker-compose.yml -f compose.worker.yml logs -f worker  # ログ
 docker compose -f docker-compose.yml -f compose.worker.yml restart worker  # worker だけ再起動
@@ -393,7 +407,18 @@ curl http://127.0.0.1:18080/healthz                                         # Wi
    ```
 
 **注意**：今までどおりの `docker compose up -d` / `docker compose down` は `docker-compose.yml` だけを読むので、別のファイルで起動した worker は止まりません（`down` では「孤児」の警告が出るだけ）。worker を扱うときは必ず両方のファイルを指定します。
-iPhone のショートカットを n8n に戻す場合は、送り先を n8n の Webhook に戻すだけです（n8n の「YouTube Transcription」は予備期間のあいだ有効のまま）。
+
+#### iPhone のショートカットを n8n に戻す
+
+送り先だけを戻すと、worker の受付の鍵（`X-API-KEY` のヘッダ）が n8n へ送られてしまいます。次のどちらかで戻します（n8n の「YouTube Transcription」は予備期間のあいだ有効のまま）。
+
+- **A（おすすめ）**：切り替える前に複製しておいた元のショートカット（n8n 宛て）を使い、切り替えた方は使わない・消す
+- **B**：切り替えたショートカットを、次の3か所とも元に戻す
+  1. 「URL の内容を取得」の宛先を n8n の Webhook に戻す
+  2. 同じアクションの「ヘッダ」から `X-API-KEY` を**消す**（残したまま n8n に送らない）
+  3. 通知の文言を元に戻す（応答の `message` は n8n の応答には無い）
+
+戻したら、そのショートカットの「URL の内容を取得」を開き、ヘッダの欄に `X-API-KEY` が無いことを目で確かめてから使います。
 
 ### Google の許可が切れたとき（一時停止の理由が「Google の許可切れ」）
 
@@ -406,18 +431,17 @@ iPhone のショートカットを n8n に戻す場合は、送り先を n8n の
    | ai-vault edit --why "YouTube Docs WorkerのGoogle許可を更新" am7ede2bpnpyjghfxw6whtscfa --set-secret refresh_token
    ```
    `scripts/obtain_google_refresh_token.py` は標準ライブラリだけで動き、127.0.0.1 で受ける形と PKCE を使い、`drive.file` だけを求めます。リフレッシュトークンだけを標準出力に出し、案内は標準エラーに出します。
-2. 上の「秘密の置き方」の方法で、WSL2 の `google_refresh_token` を書き換える
+2. WSL2 の `google_refresh_token` を置き換え、**置き換えに成功したときだけ** worker を再起動する。
+   起動時の確かめで一時停止が解け、待ちに戻していた1本から自動で再開する
    ```bash
-   D=/home/hirok/.config/youtube-docs-worker/secrets
    ai-vault run --why "YouTube Docs Workerの新しいGoogle許可をWSL2へ置く" \
      --env 'X=op://ai-vault/am7ede2bpnpyjghfxw6whtscfa/refresh_token' \
-     -- sh -c "printf %s \"\$X\" | ssh wsl-sh 'umask 077; cat > $D/google_refresh_token && chmod 600 $D/google_refresh_token'"
+     -- sh -c 'printf "%s\n__END__\n" "$X" | ssh wsl-sh "~/Development/youtube_summary_api/scripts/receive_worker_secret.sh google_refresh_token"' \
+   && ssh wsl-sh 'cd ~/Development/youtube_summary_api && docker compose -f docker-compose.yml -f compose.worker.yml restart worker'
    ```
-3. worker だけを再起動する。起動時の確かめで一時停止が解け、待ちに戻していた1本から自動で再開する
-   ```bash
-   ssh wsl-sh 'cd ~/Development/youtube_summary_api && docker compose -f docker-compose.yml -f compose.worker.yml restart worker'
-   ```
-4. 状態ページ（`https://endoke-pc.tailee48cd.ts.net:8445/`）で「動作中」に戻ったことを確かめる
+   置き換えに失敗したとき（「何も届きませんでした」「受信が途中で終わりました」など）は、既存のファイルはそのままで、worker も再起動しない。
+   1 の 1Password の更新が済んでいるかを確かめてから、2 をやり直す
+3. 状態ページ（`https://endoke-pc.tailee48cd.ts.net:8445/`）で「動作中」に戻ったことを確かめる
 
 ---
 

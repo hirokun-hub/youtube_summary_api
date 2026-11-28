@@ -66,6 +66,13 @@ def _check_document(job: dict, info: dict) -> list[str]:
             headings.append(text)
             runs = [e["textRun"] for e in p["elements"] if "textRun" in e and e["textRun"]["content"].strip()]
             assert all(r.get("textStyle", {}).get("bold") for r in runs), f"見出しが太字ではありません: {text}"
+    # 要約の本文が空でない：題名（見出し1）の下の1行より後ろから「付録」の見出しまでに、空白でない段落が1つ以上ある
+    title_at = next(n for n, p in enumerate(paragraphs) if p.get("paragraphStyle", {}).get("namedStyleType") == "HEADING_1")
+    appendix_at = next(n for n, p in enumerate(paragraphs) if _text(p).strip() == "付録：動画・チャンネル情報")
+    summary_texts = [_text(p).strip() for p in paragraphs[title_at + 2:appendix_at]
+                     if p.get("paragraphStyle", {}).get("namedStyleType", "NORMAL_TEXT") == "NORMAL_TEXT" and _text(p).strip()]
+    assert summary_texts, "要約の本文がありません"
+    printed.append(f"要約の本文の段落: {len(summary_texts)}")
     positions = [headings.index(h) for h in EXPECTED_ORDER]
     assert positions == sorted(positions), headings
     assert headings[-1] == "文字起こし"
@@ -103,6 +110,7 @@ def _check_document(job: dict, info: dict) -> list[str]:
     for table in tables:
         columns = table.get("tableStyle", {}).get("tableColumnProperties", [])
         widths = [c.get("width", {}).get("magnitude") for c in columns]
+        # 上限は 300pt（2026-11-29 に 468pt から変更。iPhone の画面に収まる幅）。四捨五入の分だけ余裕
         assert None not in widths and sum(widths) <= 301 and widths[0] <= 150, widths
         header_cells = table["tableRows"][0]["tableCells"]
         for cell in header_cells:
