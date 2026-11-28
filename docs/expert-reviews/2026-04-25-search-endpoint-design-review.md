@@ -1,37 +1,33 @@
 # 検索エンドポイント設計レビュー — 専門家合意事項
+> 調査日: 2026-04-25 対象: `.kiro/specs/search-endpoint/requirements.md` (コミット 9d5bd82) 回答者: 専門家O（アーキテクト）、専門家A（Web検索確認済）、専門家G（AI調査） 信頼度: 以下は3名のコンセンサスが取れ、かつ公式ドキュメントとの照合で信頼性97%以上と判断したもの
 
-> 調査日: 2026-04-25
-> 対象: `.kiro/specs/search-endpoint/requirements.md` (コミット 9d5bd82)
-> 回答者: 専門家O（アーキテクト）、専門家A（Web検索確認済）、専門家G（AI調査）
-> 信頼度: 以下は3名のコンセンサスが取れ、かつ公式ドキュメントとの照合で信頼性97%以上と判断したもの
-
-本ドキュメントは、`POST /api/v1/search` 追加にあたっての技術的意思決定の根拠を記録する。  
+本ドキュメントは、`POST /api/v1/search` 追加にあたっての技術的意思決定の根拠を記録する。\
 **後続の実装・リファクタリング時は必ずこの文書を参照すること。**
 
 ---
 
 ## 目次
 
-1. [HTTP クライアント (`requests` の採用と設定)](#1-http-クライアント)
-2. [クォータ追跡の二層構造](#2-クォータ追跡の二層構造)
-3. [SQLite 並行耐性設定](#3-sqlite-並行耐性設定)
-4. [非同期コンテキストでのロック](#4-非同期コンテキストでのロック)
-5. [タイムゾーン処理](#5-タイムゾーン処理)
-6. [search.list のパラメタ既定値](#6-searchlist-のパラメタ既定値)
-7. [バッチ呼び出しの設計](#7-バッチ呼び出しの設計)
-8. [transcript 除外と `has_caption` の追加](#8-transcript-除外と-has_caption-の追加)
-9. [HTTP ステータスコードの方針](#9-http-ステータスコードの方針)
-10. [Pydantic v2 スキーマ設計](#10-pydantic-v2-スキーマ設計)
-11. [観測性の最小限ライン](#11-観測性の最小限ライン)
-12. [テスト戦略](#12-テスト戦略)
-13. [保留事項（コンセンサス未形成）](#13-保留事項)
-14. [参考リンク](#14-参考リンク)
+ 1. [HTTP クライアント (](#1-http-%E3%82%AF%E3%83%A9%E3%82%A4%E3%82%A2%E3%83%B3%E3%83%88)`requests`[ の採用と設定)](#1-http-%E3%82%AF%E3%83%A9%E3%82%A4%E3%82%A2%E3%83%B3%E3%83%88)
+ 2. [クォータ追跡の二層構造](#2-%E3%82%AF%E3%82%A9%E3%83%BC%E3%82%BF%E8%BF%BD%E8%B7%A1%E3%81%AE%E4%BA%8C%E5%B1%A4%E6%A7%8B%E9%80%A0)
+ 3. [SQLite 並行耐性設定](#3-sqlite-%E4%B8%A6%E8%A1%8C%E8%80%90%E6%80%A7%E8%A8%AD%E5%AE%9A)
+ 4. [非同期コンテキストでのロック](#4-%E9%9D%9E%E5%90%8C%E6%9C%9F%E3%82%B3%E3%83%B3%E3%83%86%E3%82%AD%E3%82%B9%E3%83%88%E3%81%A7%E3%81%AE%E3%83%AD%E3%83%83%E3%82%AF)
+ 5. [タイムゾーン処理](#5-%E3%82%BF%E3%82%A4%E3%83%A0%E3%82%BE%E3%83%BC%E3%83%B3%E5%87%A6%E7%90%86)
+ 6. [search.list のパラメタ既定値](#6-searchlist-%E3%81%AE%E3%83%91%E3%83%A9%E3%83%A1%E3%82%BF%E6%97%A2%E5%AE%9A%E5%80%A4)
+ 7. [バッチ呼び出しの設計](#7-%E3%83%90%E3%83%83%E3%83%81%E5%91%BC%E3%81%B3%E5%87%BA%E3%81%97%E3%81%AE%E8%A8%AD%E8%A8%88)
+ 8. [transcript 除外と ](#8-transcript-%E9%99%A4%E5%A4%96%E3%81%A8-has_caption-%E3%81%AE%E8%BF%BD%E5%8A%A0)`has_caption`[ の追加](#8-transcript-%E9%99%A4%E5%A4%96%E3%81%A8-has_caption-%E3%81%AE%E8%BF%BD%E5%8A%A0)
+ 9. [HTTP ステータスコードの方針](#9-http-%E3%82%B9%E3%83%86%E3%83%BC%E3%82%BF%E3%82%B9%E3%82%B3%E3%83%BC%E3%83%89%E3%81%AE%E6%96%B9%E9%87%9D)
+10. [Pydantic v2 スキーマ設計](#10-pydantic-v2-%E3%82%B9%E3%82%AD%E3%83%BC%E3%83%9E%E8%A8%AD%E8%A8%88)
+11. [観測性の最小限ライン](#11-%E8%A6%B3%E6%B8%AC%E6%80%A7%E3%81%AE%E6%9C%80%E5%B0%8F%E9%99%90%E3%83%A9%E3%82%A4%E3%83%B3)
+12. [テスト戦略](#12-%E3%83%86%E3%82%B9%E3%83%88%E6%88%A6%E7%95%A5)
+13. [保留事項（コンセンサス未形成）](#13-%E4%BF%9D%E7%95%99%E4%BA%8B%E9%A0%85)
+14. [参考リンク](#14-%E5%8F%82%E8%80%83%E3%83%AA%E3%83%B3%E3%82%AF)
 
 ---
 
 ## 1. HTTP クライアント
 
-**結論: `requests.Session` + `urllib3.util.retry.Retry` で十分（3名全員一致）**
+**結論:** `requests.Session` **+** `urllib3.util.retry.Retry` **で十分（3名全員一致）**
 
 ### 採用設定
 
@@ -62,10 +58,7 @@
 
 ### 権威 / 推定 の分離
 
-| レイヤ | 役割 | 実装 |
-|---|---|---|
-| 権威（ground truth） | YouTube が 403 `quotaExceeded` を返した瞬間に「今日はもう無理」確定 | `quota_state.exhausted_until = 次のPT 0:00` |
-| 推定（estimate） | 呼び出し毎に積算したローカル値 | メモリカウンタ + SQLite `quota_state` |
+レイヤ役割実装権威（ground truth）YouTube が 403 `quotaExceeded` を返した瞬間に「今日はもう無理」確定`quota_state.exhausted_until = 次のPT 0:00`推定（estimate）呼び出し毎に積算したローカル値メモリカウンタ + SQLite `quota_state`
 
 - レスポンスで返すフィールドは `remaining_units_estimate`（"estimate" を名前で明示）
 - 実測値を返す手段は存在しない（Cloud Quotas API は設定値しか返さない / Console UI は日次集計で即時性なし）
@@ -79,7 +72,7 @@
 
 - JSON 上書き: クラッシュ時の部分書き込みリスク
 - JSONL: 追記は速いが集計で全走査が必要
-- SQLite: INSERT + `SELECT SUM()` で両立、1行 <1ms で書ける（1日100回未満なら完全に余裕）
+- SQLite: INSERT + `SELECT SUM()` で両立、1行 &lt;1ms で書ける（1日100回未満なら完全に余裕）
 
 ---
 
@@ -97,9 +90,7 @@ conn.execute("PRAGMA journal_mode=WAL;")      # 読み書き並行性の向上
 conn.execute("PRAGMA synchronous=NORMAL;")     # fsync頻度をFULLから緩和（WALなら十分安全）
 conn.execute("PRAGMA busy_timeout=5000;")      # ロック待ち最大5秒
 conn.execute("PRAGMA foreign_keys=ON;")        # 外部キー制約を有効化
-```
-
-### 書き込みパターン
+```### 書き込みパターン
 
 - 書き込みは必ず `BEGIN IMMEDIATE` で書き込みロックを先取り
 - 暗黙の `BEGIN` は後から `SQLITE_BUSY` を食う可能性がある
@@ -131,7 +122,7 @@ except Exception:
 
 ## 4. 非同期コンテキストでのロック
 
-**結論: `asyncio.Lock` を使用（3名全員一致）**
+**結論:** `asyncio.Lock` **を使用（3名全員一致）**
 
 ### `threading.Lock` を async def で使わない理由
 
@@ -167,7 +158,7 @@ class AsyncSlidingWindow:
 ### 既存 `app/core/rate_limiter.py` の扱い
 
 - 現行は `threading.Lock` ベースで `/summary` が使用中
-- `/summary` は 60秒に1回のため実害は僅少だが、**新規に書く `/search` は `asyncio.Lock` を採用**
+- `/summary` は 60秒に1回のため実害は僅少だが、**新規に書く** `/search` **は** `asyncio.Lock` **を採用**
 - 既存コードの書き換えは必須ではない（別件で対応可）
 
 ### ライブラリ採用判断
@@ -180,13 +171,13 @@ class AsyncSlidingWindow:
 
 ## 5. タイムゾーン処理
 
-**結論: `zoneinfo.ZoneInfo("America/Los_Angeles")` + datetime.combine パターン（3名全員一致、細部は多少差分あり）**
+**結論:** `zoneinfo.ZoneInfo("America/Los_Angeles")` **+ datetime.combine パターン（3名全員一致、細部は多少差分あり）**
 
 ### ゾーン名
 
 - IANA 正式名は `America/Los_Angeles`
 - `US/Pacific` は歴史的エイリアス（動作はするが非推奨）
-- **新規コードでは `America/Los_Angeles` を使用**
+- **新規コードでは** `America/Los_Angeles` **を使用**
 
 ### リセット時刻算出
 
@@ -197,7 +188,7 @@ from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 PT = ZoneInfo("America/Los_Angeles")
-
+```
 def next_pt_midnight_utc(now_utc: datetime) -> datetime:
     """次のPT 0:00をUTCで返す。DST自動処理。"""
     now_pt = now_utc.astimezone(PT)

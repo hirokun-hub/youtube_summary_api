@@ -52,10 +52,19 @@ def post_jobs(body: dict, key: str | None = None, timeout: float = 30) -> reques
     return requests.post(f"{WORKER_BASE_URL}/api/v1/jobs", data=json.dumps(body), headers=headers, timeout=timeout)
 
 
-def get_jobs(job_ids: list[str]) -> dict:
-    response = requests.get(f"{WORKER_BASE_URL}/api/v1/jobs", params={"ids": ",".join(job_ids)}, timeout=30)
-    assert response.status_code == 200
-    return response.json()
+def get_jobs(job_ids: list[str], unavailable_grace_seconds: int = 120) -> dict:
+    """状態 API を呼ぶ。worker の再起動の間（Tailscale serve が 502 を返す・つながらない）は、少し待って呼び直す。"""
+    deadline = time.monotonic() + unavailable_grace_seconds
+    while True:
+        try:
+            response = requests.get(f"{WORKER_BASE_URL}/api/v1/jobs", params={"ids": ",".join(job_ids)}, timeout=30)
+            if response.status_code == 200:
+                return response.json()
+            last = f"HTTP {response.status_code}"
+        except requests.RequestException as exc:
+            last = type(exc).__name__
+        assert time.monotonic() < deadline, f"状態 API が答えません: {last}"
+        time.sleep(3)
 
 
 def wait_until_done(job_ids: list[str], timeout_seconds: int = 1800, interval: int = 15) -> dict[str, dict]:
