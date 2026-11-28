@@ -2,9 +2,12 @@
 
 実行環境：デプロイ後（WSL2 の本番の api に反映してから、Tailscale の中の Mac で実行する）。
   ai-vault run --why "字幕APIの日本語優先をe2eで確かめる" \
-    --env 'CAPTION_API_KEY=op://ai-vault/YouTube Summary API Key (endoke-pc)/credential' \
+    --env 'CAPTION_API_KEY=op://ai-vault/dx7p4ic2wiqy5zxndebyy2d3hq/credential' \
     -- env E2E09_JA_VIDEO_ID=… E2E09_NON_JA_VIDEO_ID=… E2E09_NON_JA_EXPECTED_LANG=… .venv/bin/python -m pytest -m e2e tests/e2e/test_e2e_09_caption_japanese_first.py
+（1Password の参照は、項目名に「(」があると使えないため、項目「YouTube Summary API Key (endoke-pc)」の ID で書く）
 動画 ID は YouTubeTranscriptApi().list() で探し、実測記録に残す。呼び出しの間は1分あける。
+2026-11-29 の実測で使った値：E2E09_JA_VIDEO_ID=kh_PnQ5mY2Y（en-US 自動 → ja 自動の順）、
+E2E09_NON_JA_VIDEO_ID=nPD8lT-K6-I（en 自動 → it 自動）、E2E09_NON_JA_EXPECTED_LANG=en
 """
 
 import os
