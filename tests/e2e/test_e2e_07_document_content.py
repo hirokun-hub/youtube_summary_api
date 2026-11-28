@@ -76,6 +76,8 @@ def _check_document(job: dict, info: dict) -> list[str]:
     assert len(doc.get("inlineObjects", {})) == 1
 
     # 見出しの順と太字
+    named_bold = {s["namedStyleType"]: bool(s.get("textStyle", {}).get("bold"))
+                  for s in doc.get("namedStyles", {}).get("styles", [])}
     headings = []
     for p in paragraphs:
         style = p.get("paragraphStyle", {}).get("namedStyleType", "")
@@ -83,7 +85,10 @@ def _check_document(job: dict, info: dict) -> list[str]:
             text = _text(p).strip()
             headings.append(text)
             runs = [e["textRun"] for e in p["elements"] if "textRun" in e and e["textRun"]["content"].strip()]
-            assert all(r.get("textStyle", {}).get("bold") for r in runs), f"見出しが太字ではありません: {text}"
+            # 文字の印（bold）が無いときは、段落の型（namedStyles）の太字を受け継ぐ。Docs は同じ HTML でも、
+            # 見出しの太字を文字の印で持つ本と、段落の型だけで持つ本がある（2026-11-29 実測）
+            inherited = named_bold.get(style, False)
+            assert all(r.get("textStyle", {}).get("bold", inherited) for r in runs), f"見出しが太字ではありません: {text}"
     # 要約の本文が空でない：題名（見出し1）の下の1行より後ろから「付録」の見出しまでに、空白でない段落が1つ以上ある
     title_at = next(n for n, p in enumerate(paragraphs) if p.get("paragraphStyle", {}).get("namedStyleType") == "HEADING_1")
     appendix_at = next(n for n, p in enumerate(paragraphs) if _text(p).strip() == "付録：動画・チャンネル情報")
