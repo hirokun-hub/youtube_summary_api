@@ -1,0 +1,6 @@
+# YouTube要約ワーカー（docs_worker）専用の依存。api と同じ版に固定する（設計書001 §6-3）
+fastapi==0.115.14
+uvicorn==0.35.0
+pydantic==2.9.2
+requests==2.32.4
+markdown-it-py==4.3.0

@@ -315,6 +315,9 @@ def test_sq7_mark_exhausted_forces_true_until_pt_midnight(initialized_tracker):
     次の PT 0:00 後は False に戻る。"""
     now = datetime(2026, 4, 25, 12, 0, 0, tzinfo=timezone.utc)
     after_midnight = _next_pt_midnight_utc(now) + timedelta(minutes=1)
+    # 初期化も同じ固定時刻で行う（実際の時刻で初期化すると、固定日付の確認が「日付が戻った」扱いになり落ちる）
+    quota_tracker.reset()
+    quota_tracker.init(initialized_tracker, now_utc=now)
 
     quota_tracker.mark_exhausted(reason="youtube_403", now_utc=now)
     assert quota_tracker.is_exhausted(now_utc=now) is True

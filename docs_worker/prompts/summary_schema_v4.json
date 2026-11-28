@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary_markdown", "overview", "chapters"],
+  "properties": {
+    "summary_markdown": { "type": "string" },
+    "overview": { "type": "string" },
+    "chapters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start", "label"],
+        "properties": {
+          "start": { "type": "string" },
+          "label": { "type": "string" }
+        }
+      }
+    }
+  }
+}

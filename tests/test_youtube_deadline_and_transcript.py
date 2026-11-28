@@ -149,16 +149,73 @@ def test_y35b_empty_transcript_is_failure(
 # =========================================================
 
 def test_y36_manual_transcript_preferred_over_generated():
-    """手動作成字幕（ko）と自動生成字幕（ja）があるとき、先頭＝手動が選ばれる。"""
+    """日本語が無いとき、手動作成字幕（ko）と自動生成字幕（es）なら、今と同じ順（先頭＝手動）が選ばれる。"""
     with patch("app.services.youtube.YouTubeTranscriptApi") as mock_ytt_class:
         mock_ytt_class.return_value.list.return_value = [
             _track("ko", False, ROWS_OK),
-            _track("ja", True, ROWS_OK),
+            _track("es", True, ROWS_OK),
         ]
         fetched = _fetch_any_available_transcript(VIDEO_ID, _Deadline(REQUEST_DEADLINE_SECONDS))
 
     assert fetched.language_code == "ko"
     assert fetched.is_generated is False
+
+
+# =========================================================
+# 設計書001 step 2: 日本語の字幕を優先する（ja 手動 → ja 自動 → 残りは今の順）
+# =========================================================
+
+def test_y36g_generated_japanese_preferred_over_manual_english():
+    """手動の英語字幕と自動生成の日本語字幕がある → 日本語を選ぶ。"""
+    with patch("app.services.youtube.YouTubeTranscriptApi") as mock_ytt_class:
+        en = _track("en", False, ROWS_OK)
+        ja = _track("ja", True, ROWS_OK)
+        mock_ytt_class.return_value.list.return_value = [en, ja]
+        fetched = _fetch_any_available_transcript(VIDEO_ID, _Deadline(REQUEST_DEADLINE_SECONDS))
+
+    assert fetched.language_code == "ja"
+    assert fetched.is_generated is True
+    # 通信回数を増やさない：選んだ字幕だけを fetch する
+    en.fetch.assert_not_called()
+    ja.fetch.assert_called_once()
+
+
+def test_y36h_manual_japanese_preferred_over_generated_japanese():
+    """日本語の手動と自動がある → 手動を選ぶ（リストの順に関係なく）。"""
+    with patch("app.services.youtube.YouTubeTranscriptApi") as mock_ytt_class:
+        mock_ytt_class.return_value.list.return_value = [
+            _track("en", False, ROWS_OK),
+            _track("ja", True, ROWS_OK),
+            _track("ja", False, ROWS_OK),
+        ]
+        fetched = _fetch_any_available_transcript(VIDEO_ID, _Deadline(REQUEST_DEADLINE_SECONDS))
+
+    assert fetched.language_code == "ja"
+    assert fetched.is_generated is False
+
+
+def test_y36i_no_japanese_keeps_current_order():
+    """日本語が無い → 今と同じ順（先頭）を選ぶ。"""
+    with patch("app.services.youtube.YouTubeTranscriptApi") as mock_ytt_class:
+        mock_ytt_class.return_value.list.return_value = [
+            _track("en", False, ROWS_OK),
+            _track("fr", True, ROWS_OK),
+        ]
+        fetched = _fetch_any_available_transcript(VIDEO_ID, _Deadline(REQUEST_DEADLINE_SECONDS))
+
+    assert fetched.language_code == "en"
+
+
+def test_y36j_empty_japanese_falls_back_to_next_candidate():
+    """日本語が空 → 次の候補（残りの先頭）を選ぶ。"""
+    with patch("app.services.youtube.YouTubeTranscriptApi") as mock_ytt_class:
+        mock_ytt_class.return_value.list.return_value = [
+            _track("en", False, ROWS_OK),
+            _track("ja", True, ROWS_BLANK),
+        ]
+        fetched = _fetch_any_available_transcript(VIDEO_ID, _Deadline(REQUEST_DEADLINE_SECONDS))
+
+    assert fetched.language_code == "en"
 
 
 def test_y36b_generated_only_is_selected():

@@ -1,1 +1,4 @@
-*.sh text eol=lf
+# 既定は LF（WSL2 の core.autocrlf に左右されないよう eol=lf を明示する）
+* text=auto eol=lf
+# Windows ネイティブで動かすバッチだけ CRLF
+*.bat text eol=crlf

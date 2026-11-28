@@ -1,0 +1,294 @@
+"""web：受付 API・状態 API・状態ページ（設計書001 §6-2・§6-3）。業務規則は持たず、JobStore を呼ぶだけ。"""
+
+import hmac
+import html
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Callable
+
+from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+
+from docs_worker.job_store import Job, JobStore
+from docs_worker.models import reason_label
+from docs_worker.youtube_url import extract_video_id
+
+logger = logging.getLogger(__name__)
+
+MAX_BODY_BYTES = 1024 * 1024
+_JST = timezone(timedelta(hours=9))
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
+                               "form-action 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+REJECT_REASON_NOT_YOUTUBE = "YouTube の動画 URL ではありません"
+
+STATUS_LABELS = {
+    "queued": "待ち",
+    "processing": "処理中",
+    "retry_wait": "やり直し待ち",
+    "completed": "完了",
+    "failed": "失敗で確定",
+}
+
+
+class _JobsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    url: str | None = None
+    urls: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _exactly_one(self):
+        if (self.url is None) == (self.urls is None):
+            raise ValueError("url か urls のどちらか一方だけを送ってください")
+        if self.urls is not None and not self.urls:
+            raise ValueError("urls が空です")
+        return self
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+async def _read_limited_body(request: Request) -> bytes:
+    """Content-Length を信じず、実際に受け取った量で数える。1MB を超えたらそこで止める。"""
+    received = bytearray()
+    async for chunk in request.stream():
+        received.extend(chunk)
+        if len(received) > MAX_BODY_BYTES:
+            raise _BodyTooLarge()
+    return bytes(received)
+
+
+def _error(status: int, message: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"detail": message})
+
+
+def _job_view(job: Job) -> dict:
+    return {
+        "job_id": job.job_id,
+        "video_id": job.video_id,
+        "status": job.status,
+        "failures": {
+            "caption": job.caption_failures,
+            "summary": job.summary_failures,
+            "write": job.create_failures + job.finish_failures,
+        },
+        "document_url": job.document_url,
+        "layout_failed": job.layout_failed,
+        "last_error": job.last_error,
+    }
+
+
+def _split_urls(urls: list[str]) -> tuple[list[tuple[str, str]], list[dict]]:
+    """URL を「受け付ける (動画ID, URL)」と「断る URL と理由」に分ける。"""
+    refs: list[tuple[str, str]] = []
+    rejected: list[dict] = []
+    for url in urls:
+        video_id = extract_video_id(url)
+        if video_id is None:
+            rejected.append({"url": url[:300], "reason": REJECT_REASON_NOT_YOUTUBE})
+        else:
+            refs.append((video_id, url))
+    return refs, rejected
+
+
+def _intake_message(single: bool, accepted: int, merged: int, rejected: int, queued: int) -> str:
+    if single:
+        if accepted:
+            return f"受け付けました（待ち {queued}本）"
+        return f"すでに受付済みです（待ち {queued}本）"
+    message = f"受付 {accepted}本・重複で省略 {merged}本"
+    if rejected:
+        message += f"・受け付けられないURL {rejected}本"
+    return message + f"（待ち {queued}本）"
+
+
+def create_app(store: JobStore, intake_api_key: str, jpy_per_usd: float,
+               clock: Callable[[], datetime] | None = None) -> FastAPI:
+    clock = clock or (lambda: datetime.now(timezone.utc))
+    expected_key = intake_api_key.encode("utf-8")
+    app = FastAPI(title="YouTube Docs Worker", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next):
+        response = await call_next(request)
+        for name, value in SECURITY_HEADERS.items():
+            response.headers[name] = value
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    @app.post("/api/v1/jobs")
+    async def post_jobs(request: Request):
+        # 鍵は本文を読む前に確かめる（鍵の無い大きな本文を読まない）
+        given = request.headers.get("x-api-key", "").encode("utf-8")
+        if not given or not hmac.compare_digest(given, expected_key):
+            return _error(401, "鍵がないか、違います")
+        try:
+            raw = await _read_limited_body(request)
+        except _BodyTooLarge:
+            return _error(413, "本文が大きすぎます（1MB まで）")
+        try:
+            body = _JobsRequest.model_validate(json.loads(raw.decode("utf-8")))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError, TypeError):
+            return _error(422, "本文の形が正しくありません。{\"url\": \"...\"} か {\"urls\": [...]} で送ってください")
+
+        single = body.url is not None
+        urls = [body.url] if single else list(body.urls or [])
+        # URL の判定と SQLite への書き込みは別スレッドで行う（大きな一括受付の間も、状態ページなどの応答を止めない）
+        refs, rejected = await run_in_threadpool(_split_urls, urls)
+        if not refs:
+            return JSONResponse(status_code=422, content={
+                "detail": "YouTube の動画 URL が1つもありません", "rejected": rejected,
+                "message": "受け付けられる YouTube の URL がありませんでした",
+            })
+
+        result = await run_in_threadpool(store.add_videos, refs, clock())
+        jobs = ([{**a, "merged": False} for a in result.accepted] + [{**m, "merged": True} for m in result.merged])
+        logger.info("受付: 新規=%d まとめ=%d 断り=%d 待ち=%d",
+                    len(result.accepted), len(result.merged), len(rejected), result.queued_count)
+        return JSONResponse(status_code=202, content={
+            "accepted_count": len(result.accepted),
+            "merged_count": len(result.merged),
+            "rejected": rejected,
+            "queued_count": result.queued_count,
+            "jobs": jobs,
+            "message": _intake_message(single, len(result.accepted), len(result.merged), len(rejected),
+                                       result.queued_count),
+        })
+
+    @app.get("/api/v1/jobs")
+    def get_jobs(ids: str = ""):
+        # 件数で切り捨てない。指定された ID は、すべて jobs か not_found のどちらかに入れる
+        job_ids = list(dict.fromkeys(i.strip() for i in ids.split(",") if i.strip()))
+        jobs = store.get_jobs(job_ids)
+        found = {j.job_id for j in jobs}
+        return {"jobs": [_job_view(j) for j in jobs], "not_found": [i for i in job_ids if i not in found]}
+
+    @app.get("/healthz")
+    def healthz():
+        return {"status": "ok"}
+
+    @app.get("/", response_class=HTMLResponse)
+    def status_page():
+        return HTMLResponse(render_status_page(store, jpy_per_usd, clock()))
+
+    return app
+
+
+# --- 状態ページ ---
+
+def _e(value) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _when(value: datetime | None) -> str:
+    return value.astimezone(_JST).strftime("%m/%d %H:%M") if value else "—"
+
+
+def _yen(usd: float, jpy_per_usd: float) -> str:
+    return f"{usd * jpy_per_usd:,.1f}円"
+
+
+def _doc_link(job: Job) -> str:
+    title = _e(job.title or job.video_id)
+    if job.document_id:
+        # 保存した document ID から組み立てる（受け取った文字列をそのまま出さない）
+        return f'<a href="{_e(job.document_url)}" rel="noreferrer noopener">{title}</a>'
+    return title
+
+
+_PAGE_CSS = """
+html,body{max-width:100%;overflow-x:clip}
+@supports not (overflow:clip){html,body{overflow-x:hidden}}
+:root{--bg:#f7f7f5;--fg:#1d1d1f;--muted:#5f6368;--card:#fff;--line:#e3e3e0;--ok:#1a7f37;--warn:#b3261e;--accent:#0b57d0}
+@media (prefers-color-scheme:dark){:root{--bg:#121212;--fg:#ececec;--muted:#a8a8a8;--card:#1e1e1e;--line:#333;--ok:#5fd17a;--warn:#ff8a80;--accent:#8ab4f8}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;overflow-wrap:anywhere}
+main{max-width:760px;margin:0 auto}
+h1{font-size:1.35rem;margin:0 0 12px}
+h2{font-size:1.1rem;margin:24px 0 8px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:8px 0}
+.state-ok{color:var(--ok);font-weight:700}
+.state-pause{color:var(--warn);font-weight:700}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
+.num{font-size:1.5rem;font-weight:700}
+.label{color:var(--muted);font-size:.95rem}
+ul.list{list-style:none;padding:0;margin:0}
+ul.list li{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:6px 0}
+.meta{color:var(--muted);font-size:.95rem}
+.note{color:var(--warn);font-size:.95rem}
+a{color:var(--accent);display:inline-block;padding:2px 0;min-height:24px}
+.empty{color:var(--muted)}
+"""
+
+
+def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime) -> str:
+    snap = store.status_snapshot(now)
+    pause = snap.pause
+    if pause.paused:
+        state = (f'<p class="state-pause">一時停止中：{_e(pause.reason)}</p>'
+                 f'<p class="meta">止まった時刻 {_e(_when(pause.paused_at))}・30分ごとに自動で確かめます</p>')
+    else:
+        state = '<p class="state-ok">動作中</p>'
+
+    processing = "<p class=\"empty\">なし</p>"
+    if snap.processing:
+        p = snap.processing
+        processing = f'<div class="card">{_e(p.title or p.video_id)}<div class="meta">{_e(p.video_id)}</div></div>'
+
+    def completed_item(job: Job) -> str:
+        record = job.processing_record or {}
+        seconds = record.get("summary_seconds", job.summary_seconds)
+        cost = record.get("cost_usd", job.cost_usd) or 0.0
+        parts = [_e(_when(job.completed_at))]
+        if seconds is not None:
+            parts.append(f"{float(seconds):.0f}秒")
+        parts.append(_e(_yen(float(cost), jpy_per_usd)))
+        note = '<div class="note">書式の設定に失敗</div>' if job.layout_failed else ""
+        return f'<li>{_doc_link(job)}<div class="meta">{"・".join(parts)}</div>{note}</li>'
+
+    def failed_item(job: Job) -> str:
+        reason = _e(job.final_reason if job.document_missing else reason_label(job.final_reason))
+        if job.document_missing:
+            title = _e(job.title or job.video_id)
+        else:
+            title = _doc_link(job)
+        note = '<div class="note">書式の設定に失敗</div>' if job.layout_failed else ""
+        return (f'<li>{title}<div class="meta">{_e(_when(job.completed_at))}・理由：{reason}</div>{note}</li>')
+
+    completed = ("".join(completed_item(j) for j in snap.recent_completed)
+                 or '<li class="empty">まだありません</li>')
+    failed = "".join(failed_item(j) for j in snap.failed) or '<li class="empty">ありません</li>'
+
+    return f"""<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="60">
+<title>YouTube要約ワーカー</title>
+<style>{_PAGE_CSS}</style></head>
+<body><main>
+<h1>YouTube要約ワーカー</h1>
+{state}
+<div class="grid">
+<div class="card"><div class="label">待ち</div><div class="num">{snap.queued_count}本</div></div>
+<div class="card"><div class="label">やり直し待ち</div><div class="num">{snap.retry_wait_count}本</div></div>
+<div class="card"><div class="label">費用（今日）</div><div class="num">{_e(_yen(snap.cost_today_usd, jpy_per_usd))}</div><div class="meta">${snap.cost_today_usd:.4f}</div></div>
+<div class="card"><div class="label">費用（全期間）</div><div class="num">{_e(_yen(snap.cost_total_usd, jpy_per_usd))}</div><div class="meta">${snap.cost_total_usd:.4f}</div></div>
+</div>
+<h2>処理中</h2>
+{processing}
+<h2>最近の完了</h2>
+<ul class="list">{completed}</ul>
+<h2>失敗で確定</h2>
+<ul class="list">{failed}</ul>
+<p class="meta">60秒ごとに自動で読み直します。表示 {_e(_when(now))}（日本時間）</p>
+</main></body></html>"""

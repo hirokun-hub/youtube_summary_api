@@ -456,18 +456,36 @@ def _has_usable_transcript(transcript_text: str | None) -> bool:
     return bool(transcript_text and transcript_text.strip())
 
 
+_PREFERRED_TRANSCRIPT_LANGUAGE = "ja"
+
+
+def _order_japanese_first(transcript_list) -> list:
+    """字幕の候補を「日本語の手動 → 日本語の自動 → 残り（元の順）」に並べ替える。通信はしない。"""
+    tracks = list(transcript_list)
+
+    def is_japanese(track) -> bool:
+        return str(getattr(track, "language_code", "")).split("-")[0] == _PREFERRED_TRANSCRIPT_LANGUAGE
+
+    ja_manual = [t for t in tracks if is_japanese(t) and not t.is_generated]
+    ja_generated = [t for t in tracks if is_japanese(t) and t.is_generated]
+    rest = [t for t in tracks if not is_japanese(t)]
+    return ja_manual + ja_generated + rest
+
+
 def _fetch_any_available_transcript(
     video_id: str, deadline: _Deadline
 ) -> FetchedTranscript | None:
-    """動画に付いている字幕を1本取得する。言語は問わない。
+    """動画に付いている字幕を1本取得する。日本語を優先し、無ければ言語は問わない。
 
     責務:
         「どの字幕を使うか」の選択だけを担う。取得中の失敗は例外のまま呼び出し元へ返す。
 
     選択規則:
         TranscriptList は 手動作成字幕 → 自動生成字幕 の順に並ぶ。
-        先頭から順に取得し、本文のある字幕が見つかった時点で採用する。
-        先頭トラックが0行、または全行が空白だけでも、締め切りが残っていれば次のトラックを試す。
+        試す順は「日本語（ja）の手動 → 日本語の自動 → 残りは TranscriptList の順」。
+        並べ替えは list() の結果の中だけで行うので、通信回数（list() の2通信＋試した字幕の fetch()）は増えない。
+        その順に取得し、本文のある字幕が見つかった時点で採用する。
+        候補が0行、または全行が空白だけでも、締め切りが残っていれば次の候補を試す。
         これにより「1本目が空で2本目が正常」な動画でも取りこぼさない（US-4）。
 
     時間の上限:
@@ -484,7 +502,7 @@ def _fetch_any_available_transcript(
     """
     http_client = _TimeoutSession(deadline)
     transcript_list = YouTubeTranscriptApi(http_client=http_client).list(video_id)
-    for transcript in transcript_list:
+    for transcript in _order_japanese_first(transcript_list):
         if deadline.expired():
             break
         fetched = transcript.fetch()
