@@ -50,13 +50,19 @@ def test_e2e_03_only_reachable_through_tailscale_serve():
     assert not _reachable(TAILSCALE_IP, 18080), "Tailscale の住所の 18080 に直接届いてしまいます"
 
     # Windows の LAN の住所（形だけを記録する）
-    ipconfig = sh("ipconfig.exe", check=False)
+    # 日本語の Windows の ipconfig は CP932 で出るので、UTF-8 に直して読む
+    ipconfig = sh("/mnt/c/Windows/System32/ipconfig.exe | iconv -f CP932 -t UTF-8")
     lan = [ip for ip in re.findall(r"IPv4[^:]*:\s*([0-9.]+)", ipconfig)
            if not ip.startswith(("100.", "127.", "172.")) and not ip.startswith("169.254.")]
+    assert lan, "Windows の LAN の住所が見つかりません（確かめが抜けないよう、見つからなければ失敗にする）"
     shapes = [re.sub(r"\.\d+\.\d+$", ".x.x", ip) for ip in lan]
     print(f"\n[E2E-03] Windows の LAN の住所の形: {shapes}")
     for ip in lan:
+        # 対照：同じ住所の api（0.0.0.0:10000 で公開）には届く＝この Mac から LAN の住所へ届く状態で確かめている
+        assert _reachable(ip, 10000), "LAN の住所に届かない状態なので、18080 の確かめになりません"
         assert not _reachable(ip, 18080), "LAN の住所の 18080 に届いてしまいます"
+    # 対照：Tailscale の住所の api（10000）には届く
+    assert _reachable(TAILSCALE_IP, 10000)
 
     engine = sh("docker version --format '{{.Server.Version}}'").strip()
     print(f"[E2E-03] Docker Engine: {engine}")
