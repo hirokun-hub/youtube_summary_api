@@ -4,6 +4,7 @@ import hmac
 import html
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
@@ -22,7 +23,8 @@ MAX_BODY_BYTES = 1024 * 1024
 _JST = timezone(timedelta(hours=9))
 
 SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src https://i.ytimg.com; "
+                               "base-uri 'none'; "
                                "form-action 'none'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
@@ -178,10 +180,23 @@ def create_app(store: JobStore, intake_api_key: str, jpy_per_usd: float,
         return {"status": "ok"}
 
     @app.get("/", response_class=HTMLResponse)
-    def status_page():
-        return HTMLResponse(render_status_page(store, jpy_per_usd, clock()))
+    def status_page(page: str = "1"):
+        return HTMLResponse(render_status_page(store, jpy_per_usd, clock(), _page_number(page)))
 
     return app
+
+
+def _page_number(page: str) -> int:
+    """ページ番号。整数として読める値（半角の数字。先頭の + - は可）は、桁がいくつでも、ストック側で最初か最後の
+    ページに収める（大きすぎる値は最後、0以下は最初）。それ以外（全角・上付きなどの数字、小数、文字）は1ページ目。
+    どれも HTTP 200 で返す。int() に長い文字列を渡さないよう、桁数で大きさを決めてから変換する。"""
+    if not re.fullmatch(r"[+-]?[0-9]+", page, flags=re.ASCII):
+        return 1
+    negative = page.startswith("-")
+    digits = page.lstrip("+-").lstrip("0") or "0"
+    if len(digits) > 9:
+        return 0 if negative else 10**9
+    return -int(digits) if negative else int(digits)
 
 
 # --- 状態ページ ---
@@ -194,8 +209,51 @@ def _when(value: datetime | None) -> str:
     return value.astimezone(_JST).strftime("%m/%d %H:%M") if value else "—"
 
 
+def _clock_time(value: datetime | None) -> str:
+    return value.astimezone(_JST).strftime("%H:%M") if value else "—"
+
+
 def _yen(usd: float, jpy_per_usd: float) -> str:
-    return f"{usd * jpy_per_usd:,.1f}円"
+    """円の小数第1位まで。0より大きいのに丸めると 0.0円 になる額は「0.1円未満」と出す（使っていないように見せない）。"""
+    yen = usd * jpy_per_usd
+    if 0 < yen < 0.05:
+        return "0.1円未満"
+    return f"{yen:,.1f}円"
+
+
+def _daily_chart(by_day: tuple[float, ...], month: int, today: int, now: datetime, jpy_per_usd: float) -> str:
+    """今月の日ごとの費用の棒グラフ。JavaScript を使わず、HTML の選択ボタン（radio）と CSS だけで作る。
+    棒をタップ・クリックするか、キーボードの矢印で選ぶと、その日の日付と額がグラフの上に出る（初めは今日）。
+    費用が0の日は低い印にする。これからの日は選べない空の列にする。"""
+    if not by_day:
+        return ""
+    peak = max(by_day) or 1.0
+    days = len(by_day)
+    radios, readouts, bars, rules = [], [], [], []
+    for n, usd in enumerate(by_day, start=1):
+        if n > today:
+            bars.append('<span class="b"></span>')
+            continue
+        weekday = _WEEKDAYS[(now.astimezone(_JST).replace(day=n)).weekday()]
+        text = f"{month}/{n}（{weekday}） {_yen(usd, jpy_per_usd)}"
+        checked = " checked" if n == today else ""
+        radios.append(f'<input type="radio" name="cost-day" id="cd{n}" class="sr"{checked}>')
+        readouts.append(f'<span class="r r{n}">{_e(text)}</span>')
+        fill = ('<span class="fill zero"></span>' if usd <= 0
+                else f'<span class="fill" style="height:max(3px,{100 * usd / peak:.1f}%)"></span>')
+        bars.append(f'<label for="cd{n}" class="b b{n}">{fill}<span class="sr">{_e(text)}</span></label>')
+        rules.append(f"#cd{n}:checked~.readout .r{n}{{display:inline}}"
+                     f"#cd{n}:checked~.bars .b{n} .fill{{background:var(--fg)}}"
+                     f"#cd{n}:focus-visible~.bars .b{n}{{outline:2px solid var(--accent);outline-offset:1px}}")
+    ticks = (f'<span style="grid-column:1;justify-self:start">1日</span>'
+             f'<span style="grid-column:15;justify-self:center">15日</span>'
+             f'<span style="grid-column:{days};justify-self:end">{days}日</span>')
+    columns = f"grid-template-columns:repeat({days},1fr)"
+    return (f'<div class="daily" role="group" aria-label="{month}月の日ごとの費用（棒を選ぶとその日の額が出ます）">'
+            f'<style>{"".join(rules)}</style>{"".join(radios)}'
+            f'<p class="readout" aria-live="polite">{"".join(readouts)}</p>'
+            f'<div class="bars" style="{columns}">{"".join(bars)}</div>'
+            f'<div class="ticks" style="{columns}">{ticks}</div></div>')
 
 
 def _doc_link(job: Job) -> str:
@@ -206,55 +264,136 @@ def _doc_link(job: Job) -> str:
     return title
 
 
+# サムネイルは video_id から組み立てる（受け取った文字列や保存した URL をそのまま出さない）。読み込み先は CSP の img-src で i.ytimg.com だけに絞る
+_VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+
+
+def _thumb(job: Job) -> str:
+    if not _VIDEO_ID_RE.fullmatch(job.video_id or ""):
+        return '<div class="thumb"></div>'
+    return (f'<img class="thumb" src="https://i.ytimg.com/vi/{job.video_id}/mqdefault.jpg" alt="" '
+            'loading="lazy" width="120" height="68">')
+
+
+def _video_row(job: Job, title_html: str, meta_html: str) -> str:
+    channel = f'<div class="channel">{_e(job.channel_name)}</div>' if job.channel_name else ""
+    return (f'<div class="video">{_thumb(job)}<div class="body"><div class="title">{title_html}</div>'
+            f'{channel}{meta_html}</div></div>')
+
+
 _PAGE_CSS = """
 html,body{max-width:100%;overflow-x:clip}
 @supports not (overflow:clip){html,body{overflow-x:hidden}}
-:root{--bg:#f7f7f5;--fg:#1d1d1f;--muted:#5f6368;--card:#fff;--line:#e3e3e0;--ok:#1a7f37;--warn:#b3261e;--accent:#0b57d0}
-@media (prefers-color-scheme:dark){:root{--bg:#121212;--fg:#ececec;--muted:#a8a8a8;--card:#1e1e1e;--line:#333;--ok:#5fd17a;--warn:#ff8a80;--accent:#8ab4f8}}
+:root{--bg:#f7f7f5;--fg:#1d1d1f;--muted:#5f6368;--card:#fff;--line:#e3e3e0;--ok:#1a7f37;--warn:#b3261e;--accent:#0b57d0;--bar:#0b57d0;--ok-bg:#e6f4ea;--warn-bg:#fce8e6}
+@media (prefers-color-scheme:dark){:root{--bg:#121212;--fg:#ececec;--muted:#a8a8a8;--card:#1e1e1e;--line:#333;--ok:#5fd17a;--warn:#ff8a80;--accent:#8ab4f8;--bar:#5b8def;--ok-bg:#1d3324;--warn-bg:#3a1f1c}}
 *{box-sizing:border-box}
 body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;overflow-wrap:anywhere}
 main{max-width:760px;margin:0 auto}
 h1{font-size:1.35rem;margin:0 0 12px}
 h2{font-size:1.1rem;margin:24px 0 8px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:8px 0}
-.state-ok{color:var(--ok);font-weight:700}
 .state-pause{color:var(--warn);font-weight:700}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
-.num{font-size:1.5rem;font-weight:700}
+.top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 0 8px}
+.top h1{margin:0}
+.pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.9rem;font-weight:700;white-space:nowrap}
+.pill.ok{color:var(--ok);background:var(--ok-bg)}
+.pill.pause{color:var(--warn);background:var(--warn-bg)}
+.strip{display:grid;grid-template-columns:1fr 1fr;padding:0}
+.strip .cell{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:10px 14px}
+.strip .cell+.cell{border-left:1px solid var(--line)}
+.val{font-weight:700;font-size:1.1rem;font-variant-numeric:tabular-nums}
+.cost .hero{font-size:2.4rem;font-weight:700;line-height:1.2;letter-spacing:-.01em;font-variant-numeric:tabular-nums;margin:2px 0 4px}
+.cost .sub{display:flex;flex-wrap:wrap;gap:4px 16px;color:var(--muted);font-size:.95rem}
+.cost .sub b{color:var(--fg);font-variant-numeric:tabular-nums}
+.sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.daily{position:relative;margin-top:12px}
+.readout{margin:0 0 6px;min-height:1.6em;font-size:.95rem;font-variant-numeric:tabular-nums}
+.readout .r{display:none}
+.bars{display:grid;gap:2px;height:64px;border-bottom:1px solid var(--line)}
+.bars .b{display:flex;flex-direction:column;justify-content:flex-end;height:100%;cursor:pointer;border-radius:3px}
+.bars .fill{display:block;background:var(--bar);border-radius:2px 2px 0 0}
+.bars .fill.zero{height:2px;background:var(--line);border-radius:1px}
+.ticks{display:grid;margin-top:4px;color:var(--muted);font-size:.8rem;white-space:nowrap}
 .label{color:var(--muted);font-size:.95rem}
 ul.list{list-style:none;padding:0;margin:0}
 ul.list li{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:6px 0}
 .meta{color:var(--muted);font-size:.95rem}
 .note{color:var(--warn);font-size:.95rem}
 a{color:var(--accent);display:inline-block;padding:2px 0;min-height:24px}
+.video{display:flex;gap:12px;align-items:flex-start}
+.thumb{flex:0 0 120px;width:120px;height:68px;border-radius:6px;object-fit:cover;background:var(--line);display:block}
+.body{min-width:0;flex:1}
+.title{font-weight:600;line-height:1.45}
+.title a{display:inline;padding:0}
+.channel{color:var(--muted);font-size:.95rem;margin-top:2px}
 .empty{color:var(--muted)}
+ul.list li.day{background:none;border:0;padding:12px 2px 2px;margin:0;color:var(--muted);font-weight:700;font-size:.95rem}
+.count{color:var(--muted);font-weight:400;font-size:.95rem}
+.pager{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:12px 0}
+.pager a,.pager .off{display:inline-flex;align-items:center;min-height:44px;padding:0 14px;border:1px solid var(--line);border-radius:10px;background:var(--card);text-decoration:none}
+.pager .off{color:var(--muted);opacity:.5}
+.pos{color:var(--muted);font-size:.95rem}
 """
 
 
-def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime) -> str:
-    snap = store.status_snapshot(now)
+_WEEKDAYS = "月火水木金土日"
+
+
+def _day_label(value: datetime | None) -> str:
+    if not value:
+        return "日付なし"
+    day = value.astimezone(_JST)
+    return f"{day.month}/{day.day}（{_WEEKDAYS[day.weekday()]}）"
+
+
+def _with_day_headings(jobs: list[Job], render) -> str:
+    """日本時間の日付が変わるところに、日付の見出しを挟む。"""
+    out, last = [], None
+    for job in jobs:
+        label = _day_label(job.completed_at)
+        if label != last:
+            out.append(f'<li class="day">{_e(label)}</li>')
+            last = label
+        out.append(render(job))
+    return "".join(out)
+
+
+def _pager(page: int, page_count: int) -> str:
+    if page_count <= 1:
+        return ""
+    newer = (f'<a href="?page={page - 1}">← 新しい</a>' if page > 1 else '<span class="off">← 新しい</span>')
+    older = (f'<a href="?page={page + 1}">古い →</a>' if page < page_count else '<span class="off">古い →</span>')
+    return f'<nav class="pager">{newer}<span class="pos">{page} / {page_count} ページ</span>{older}</nav>'
+
+
+def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page: int = 1) -> str:
+    snap = store.status_snapshot(now, page)
     pause = snap.pause
     if pause.paused:
-        state = (f'<p class="state-pause">一時停止中：{_e(pause.reason)}</p>'
+        pill = '<span class="pill pause">● 一時停止中</span>'
+        state = (f'<p class="state-pause">{_e(pause.reason)}</p>'
                  f'<p class="meta">止まった時刻 {_e(_when(pause.paused_at))}・30分ごとに自動で確かめます</p>')
     else:
-        state = '<p class="state-ok">動作中</p>'
+        pill = '<span class="pill ok">● 動作中</span>'
+        state = ""
 
     processing = "<p class=\"empty\">なし</p>"
     if snap.processing:
         p = snap.processing
-        processing = f'<div class="card">{_e(p.title or p.video_id)}<div class="meta">{_e(p.video_id)}</div></div>'
+        meta = f'<div class="meta">{_e(p.video_id)}</div>'
+        processing = f'<div class="card">{_video_row(p, _e(p.title or p.video_id), meta)}</div>'
 
     def completed_item(job: Job) -> str:
         record = job.processing_record or {}
         seconds = record.get("summary_seconds", job.summary_seconds)
         cost = record.get("cost_usd", job.cost_usd) or 0.0
-        parts = [_e(_when(job.completed_at))]
+        parts = [_e(_clock_time(job.completed_at))]  # 日付は上の見出しに出す
         if seconds is not None:
             parts.append(f"{float(seconds):.0f}秒")
         parts.append(_e(_yen(float(cost), jpy_per_usd)))
         note = '<div class="note">書式の設定に失敗</div>' if job.layout_failed else ""
-        return f'<li>{_doc_link(job)}<div class="meta">{"・".join(parts)}</div>{note}</li>'
+        meta = f'<div class="meta">{"・".join(parts)}</div>{note}'
+        return f'<li>{_video_row(job, _doc_link(job), meta)}</li>'
 
     def failed_item(job: Job) -> str:
         reason = _e(job.final_reason if job.document_missing else reason_label(job.final_reason))
@@ -263,32 +402,46 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime) -> st
         else:
             title = _doc_link(job)
         note = '<div class="note">書式の設定に失敗</div>' if job.layout_failed else ""
-        return (f'<li>{title}<div class="meta">{_e(_when(job.completed_at))}・理由：{reason}</div>{note}</li>')
+        # 失敗でも、要約にかかった時間（測っていなければ —）と、記録済みの試行の費用の合計を出す
+        seconds = job.summary_seconds
+        parts = [_e(_clock_time(job.completed_at)), f"{float(seconds):.0f}秒" if seconds is not None else "—",
+                 _e(_yen(snap.failed_cost_usd.get(job.job_id, 0.0), jpy_per_usd))]
+        meta = f'<div class="meta">{"・".join(parts)}・理由：{reason}</div>{note}'
+        return f'<li>{_video_row(job, title, meta)}</li>'
 
-    completed = ("".join(completed_item(j) for j in snap.recent_completed)
+    completed = (_with_day_headings(snap.recent_completed, completed_item)
                  or '<li class="empty">まだありません</li>')
-    failed = "".join(failed_item(j) for j in snap.failed) or '<li class="empty">ありません</li>'
+    failed = _with_day_headings(snap.failed, failed_item) or '<li class="empty">ありません</li>'
+    pager = _pager(snap.page, snap.page_count)
+    # 自動の読み直しは1ページ目だけ（古いページを見ている途中で画面が戻らないように）
+    refresh = '<meta http-equiv="refresh" content="60">' if snap.page == 1 else ""
+    refresh_note = "60秒ごとに自動で読み直します。" if snap.page == 1 else ""
 
     return f"""<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="60">
+{refresh}
 <title>YouTube要約ワーカー</title>
 <style>{_PAGE_CSS}</style></head>
 <body><main>
-<h1>YouTube要約ワーカー</h1>
+<header class="top"><h1>YouTube要約ワーカー</h1>{pill}</header>
 {state}
-<div class="grid">
-<div class="card"><div class="label">待ち</div><div class="num">{snap.queued_count}本</div></div>
-<div class="card"><div class="label">やり直し待ち</div><div class="num">{snap.retry_wait_count}本</div></div>
-<div class="card"><div class="label">費用（今日）</div><div class="num">{_e(_yen(snap.cost_today_usd, jpy_per_usd))}</div><div class="meta">${snap.cost_today_usd:.4f}</div></div>
-<div class="card"><div class="label">費用（全期間）</div><div class="num">{_e(_yen(snap.cost_total_usd, jpy_per_usd))}</div><div class="meta">${snap.cost_total_usd:.4f}</div></div>
+<div class="card strip">
+<div class="cell"><span class="label">待ち</span><span class="val">{snap.queued_count}本</span></div>
+<div class="cell"><span class="label">やり直し待ち</span><span class="val">{snap.retry_wait_count}本</span></div>
 </div>
+<section class="card cost">
+<div class="label">今月の費用（{snap.month}月）</div>
+<div class="hero">{_e(_yen(snap.cost_month_usd, jpy_per_usd))}</div>
+<div class="sub"><span>今日 <b>{_e(_yen(snap.cost_today_usd, jpy_per_usd))}</b></span><span>先月（{snap.last_month}月）<b>{_e(_yen(snap.cost_last_month_usd, jpy_per_usd))}</b></span></div>
+{_daily_chart(snap.cost_by_day, snap.month, now.astimezone(_JST).day, now, jpy_per_usd)}
+</section>
 <h2>処理中</h2>
 {processing}
-<h2>最近の完了</h2>
+<h2>完了 <span class="count">{snap.completed_total}本</span></h2>
 <ul class="list">{completed}</ul>
+{pager}
 <h2>失敗で確定</h2>
 <ul class="list">{failed}</ul>
-<p class="meta">60秒ごとに自動で読み直します。表示 {_e(_when(now))}（日本時間）</p>
+<p class="meta">{refresh_note}表示 {_e(_when(now))}（日本時間）</p>
 </main></body></html>"""

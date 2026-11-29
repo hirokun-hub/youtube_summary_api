@@ -1,7 +1,7 @@
 """設計書001 step 3-4・7-1: 受付 API・状態 API・状態ページ（FastAPI の TestClient）。"""
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
@@ -162,10 +162,10 @@ def test_web_docs_are_disabled(client):
 
 # --- 状態ページ（step 7-1） ---
 
-def _complete(store, url_id, title, doc_id, now=NOW, layout_failed=False):
+def _complete(store, url_id, title, doc_id, now=NOW, layout_failed=False, channel=None):
     job_id = store.add_videos([(url_id, f"https://youtu.be/{url_id}")], now).accepted[0]["job_id"]
     store.claim_next(now)
-    store.save_caption(job_id, {"title": title}, now)
+    store.save_caption(job_id, {"title": title, "channel_name": channel} if channel else {"title": title}, now)
     store.save_summary(job_id, {}, {"cost_usd": 0.023, "seconds": 41.2}, now)
     store.save_document_id(job_id, doc_id, now)
     if layout_failed:
@@ -180,11 +180,12 @@ def test_web_status_page_headers(client):
     res = client.get("/")
     assert res.status_code == 200
     assert res.headers["content-security-policy"] == (
-        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        "default-src 'none'; style-src 'unsafe-inline'; img-src https://i.ytimg.com; base-uri 'none'; "
+        "form-action 'none'; frame-ancestors 'none'")
     assert res.headers["x-content-type-options"] == "nosniff"
     assert res.headers["referrer-policy"] == "no-referrer"
     assert '<meta http-equiv="refresh" content="60">' in res.text
-    assert "<img" not in res.text  # サムネイルは出さない
+    assert "<script" not in res.text  # JavaScript は使わない（グラフもサーバーで SVG に描く）
 
 
 def test_web_status_page_contents_and_escape(client, store):
@@ -203,9 +204,10 @@ def test_web_status_page_contents_and_escape(client, store):
     assert 'href="https://docs.google.com/document/d/DOC_A/edit"' in text
     assert "書式の設定に失敗" in text
     assert "Google ドキュメントを作れませんでした" in text
-    assert "動作中" in text and "待ち" in text and "やり直し待ち" in text
-    assert "費用（今日）" in text and "費用（全期間）" in text
-    assert "7.1円" in text  # 0.046 ドル × 155 = 7.13円（2本分）
+    assert "● 動作中" in text and "待ち" in text and "やり直し待ち" in text
+    assert "今月の費用（11月）" in text and "先月（10月）" in text
+    assert "今日 <b>7.1円</b>" in text  # 0.046 ドル × 155 = 7.13円（2本分）
+    assert '<div class="hero">7.1円</div>' in text  # 今月も小数第1位まで
 
 
 def test_web_status_page_shows_pause_reason(client, store):
@@ -213,7 +215,7 @@ def test_web_status_page_shows_pause_reason(client, store):
     store.claim_next(NOW)
     store.pause("OpenAI の残高・利用上限切れ", NOW, job_id=job_id)
     text = client.get("/").text
-    assert "一時停止中：OpenAI の残高・利用上限切れ" in text
+    assert "● 一時停止中" in text and "OpenAI の残高・利用上限切れ" in text and "● 動作中" not in text
 
 
 def test_web_status_page_failure_document_link(client, store):
@@ -260,3 +262,103 @@ def test_web_review_a6_intake_db_work_runs_off_event_loop(client, store):
     store.add_videos = spy
     assert post(client, {"url": V1}).status_code == 202
     assert seen["on_loop"] is False
+
+
+# --- 状態ページの見た目（2026-11-29 ユーザーの依頼：サムネイル・チャンネル名・日付の区切り・ページ分け・今月と先月の費用） ---
+
+def test_web_status_page_thumbnail_is_built_from_video_id(client, store):
+    _complete(store, "aaaaaaaaaaa", "動画", "DOC_A")
+    text = client.get("/").text
+    assert '<img class="thumb" src="https://i.ytimg.com/vi/aaaaaaaaaaa/mqdefault.jpg"' in text
+
+
+def test_web_status_page_shows_channel_and_day_heading(client, store):
+    _complete(store, "aaaaaaaaaaa", "動画", "DOC_A", channel="<b>テストch</b>")
+    text = client.get("/").text
+    assert '<div class="channel">&lt;b&gt;テストch&lt;/b&gt;</div>' in text
+    assert '<li class="day">11/28（土）</li>' in text  # NOW は日本時間 11/28 12:00
+
+
+def test_web_status_page_pagination(client, store, monkeypatch):
+    import docs_worker.job_store as js
+    monkeypatch.setattr(js, "STATUS_PAGE_SIZE", 2)
+    for n in range(5):
+        _complete(store, f"{n:011d}", f"動画{n}", f"DOC_{n}", now=NOW + timedelta(minutes=n))
+    first = client.get("/").text
+    assert "1 / 3 ページ" in first and 'href="?page=2"' in first and "動画4" in first and "動画2" not in first
+    assert '<meta http-equiv="refresh" content="60">' in first
+    second = client.get("/?page=2").text
+    assert "2 / 3 ページ" in second and "動画2" in second and "動画4" not in second
+    assert '<meta http-equiv="refresh"' not in second  # 古いページは自動で読み直さない
+
+
+@pytest.mark.parametrize("value,shown", [
+    ("3", 3), ("+2", 2), ("999", 3), ("1000000", 3), ("9" * 5000, 3),  # 整数にできる大きな値は最後のページ
+    ("0", 1), ("-1", 1), ("-99999999", 1),  # 整数にできる小さな値は最初のページ
+    ("abc", 1), ("", 1), ("1.5", 1), ("²", 1), ("１", 1), ("٣", 1), ("1e3", 1),  # 整数にできない値は1ページ目
+])
+def test_web_status_page_number_out_of_range(client, store, monkeypatch, value, shown):
+    """レビュー（Middle 5）：範囲の外・無効なページ番号でも HTTP 200 で、端のページか1ページ目を返す。"""
+    import docs_worker.job_store as js
+    monkeypatch.setattr(js, "STATUS_PAGE_SIZE", 2)
+    for n in range(5):
+        _complete(store, f"{n:011d}", f"動画{n}", f"DOC_{n}", now=NOW + timedelta(minutes=n))
+    res = client.get("/", params={"page": value})
+    assert res.status_code == 200
+    assert f"{shown} / 3 ページ" in res.text
+
+
+def test_web_status_page_daily_chart(client, store):
+    """レビュー（Middle 1）：日ごとの額は JavaScript なしで、棒（label）を選ぶとページの中に出る。初めは今日。"""
+    _complete(store, "aaaaaaaaaaa", "動画", "DOC_A")
+    text = client.get("/").text
+    assert "<script" not in text
+    assert 'aria-label="11月の日ごとの費用' in text
+    # NOW は日本時間 11/28。選べるのは 1〜28日、29・30日は空の列
+    assert text.count('name="cost-day"') == 28 and text.count("<label for=\"cd") == 28
+    assert '<input type="radio" name="cost-day" id="cd28" class="sr" checked>' in text
+    assert '<span class="r r28">11/28（土） 3.6円</span>' in text  # 費用のある日
+    assert '<span class="r r1">11/1（日） 0.0円</span>' in text  # 0円の日も選べる
+    assert text.count('<span class="fill zero"></span>') == 27
+    assert "#cd28:checked~.readout .r28{display:inline}" in text
+    assert "#cd1:focus-visible~.bars .b1{outline" in text  # キーボードで選んでいる棒が分かる
+
+
+def test_web_status_page_tiny_cost_is_not_zero(client, store):
+    """レビュー（Middle 4）：丸めると 0.0円 になる正の額は「0.1円未満」と出す。今月の大きな表示も同じ。"""
+    job_id = store.add_videos([("aaaaaaaaaaa", "u")], NOW).accepted[0]["job_id"]
+    store.claim_next(NOW)
+    store.record_summary_attempt_cost(job_id, {"cost_usd": 0.0002}, NOW)  # 0.031円
+    text = client.get("/").text
+    assert '<div class="hero">0.1円未満</div>' in text
+    assert "今日 <b>0.1円未満</b>" in text and "11/28（土） 0.1円未満" in text
+    assert "先月（10月）<b>0.0円</b>" in text  # 使っていない月は 0.0円 のまま
+
+
+def test_web_status_page_failed_row_shows_seconds_and_cost(client, store):
+    """レビュー（Middle 2）：失敗で確定の行にも時間と費用を出す。費用は記録済みの試行の合計、測っていない時間は —。"""
+    later = NOW + timedelta(minutes=5)
+    # 要約が2回失敗（どちらも使用量が返り費用がかかった）→【要約失敗】ドキュメントあり
+    a = store.add_videos([("aaaaaaaaaaa", "u")], NOW).accepted[0]["job_id"]
+    store.claim_next(NOW)
+    store.save_caption(a, {"title": "要約失敗の動画"}, NOW)
+    for when in (NOW, later):
+        store.record_summary_attempt_cost(a, {"cost_usd": 0.02}, when)
+        store.record_failure(a, Stage.SUMMARY, {"error_code": "BAD_OUTPUT"}, when)
+        store.claim_next(later)
+    store.mark_document_creation_started(a, DocKind.SUMMARY_FAILED, later)
+    store.save_document_id(a, "FAILDOC", later)
+    store.complete(a, None, later)
+    # 要約は成功（4秒）したが、文書を作れずに確定（ドキュメントなし）
+    b = store.add_videos([("bbbbbbbbbbb", "u")], NOW).accepted[0]["job_id"]
+    store.claim_next(later)
+    store.save_caption(b, {"title": "作成失敗の動画"}, later)
+    store.save_summary(b, {}, {"cost_usd": 0.01, "seconds": 4.2}, later)
+    for _ in range(2):
+        store.record_failure(b, Stage.CREATE, {"error_code": "G403"}, later)
+        store.claim_next(later + timedelta(hours=1))
+    text = client.get("/").text
+    failed = text.split("失敗で確定", 1)[1]
+    assert "https://docs.google.com/document/d/FAILDOC/edit" in failed
+    assert "—・6.2円・理由：" in failed  # 0.04 ドル × 155 = 6.2円。要約の時間は測れていない
+    assert "4秒・1.6円・理由：Google ドキュメントを作れませんでした" in failed

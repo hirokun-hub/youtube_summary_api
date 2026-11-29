@@ -86,6 +86,7 @@ CREATE_ERROR_LIMIT = 8
 _ID_CHUNK = 500
 DEFAULT_PAUSE_PROBE_INTERVAL_SECONDS = 1800
 STATUS_LIST_LIMIT = 50
+STATUS_PAGE_SIZE = 20  # 状態ページの「完了」の1ページの件数（2026-11-29 ユーザーの依頼でページ分け）
 
 PAUSE_REASON_OPENAI = "OpenAI の残高・利用上限切れ"
 PAUSE_REASON_GOOGLE_AUTH = "Google の許可切れ"
@@ -159,6 +160,11 @@ class Job:
         return source.get("title")
 
     @property
+    def channel_name(self) -> str | None:
+        source = self.caption or self.failure_metadata or {}
+        return source.get("channel_name")
+
+    @property
     def document_url(self) -> str | None:
         if not self.document_id:
             return None
@@ -210,6 +216,15 @@ class StatusSnapshot:
     failed: list[Job] = field(default_factory=list)
     cost_today_usd: float = 0.0
     cost_total_usd: float = 0.0
+    cost_month_usd: float = 0.0  # 今月（日本時間の暦の月）
+    cost_last_month_usd: float = 0.0  # 先月
+    month: int = 1  # 今月の月の数字（ページの見出し用）
+    last_month: int = 12
+    cost_by_day: tuple[float, ...] = ()  # 今月の1日から月末までの、日ごとの費用（日本時間）
+    failed_cost_usd: dict[str, float] = field(default_factory=dict)  # 失敗で確定した1本ごとの、試行の費用の合計
+    completed_total: int = 0
+    page: int = 1
+    page_count: int = 1
 
 
 _SCHEMA = """
@@ -478,7 +493,7 @@ class JobStore:
     def save_summary(self, job_id: str, summary: dict, usage_and_cost: dict, now: datetime) -> None:
         """段階2。要約・使用量・費用を保存する。
 
-        費用は試行ごとの記録（summary_costs）にも1件残す。費用の合計（今日・全期間）は、成功・失敗を含む
+        費用は試行ごとの記録（summary_costs）にも1件残す。費用の合計（今日・今月・先月・全期間）は、成功・失敗を含む
         この試行ごとの記録から数える（失敗した試行の分は record_summary_attempt_cost が残す）。
         OpenAI の残高切れで止めていたときは、要約を保存できたこと自体が回復の確かめなので、同じ書き込みで再開する。
         """
@@ -944,22 +959,54 @@ class JobStore:
         with self._read() as conn:
             return self._to_job(self._row(conn, job_id))
 
-    def status_snapshot(self, now: datetime) -> StatusSnapshot:
-        """状態ページ用の一覧と集計（今日と全期間の費用の合計を含む。今日は日本時間の日付で数える）。"""
+    def status_snapshot(self, now: datetime, page: int = 1) -> StatusSnapshot:
+        """状態ページ用の一覧と集計（今日・今月・先月・全期間の費用の合計を含む。日と月は日本時間で数える）。
+        完了は新しい順に STATUS_PAGE_SIZE 件ずつのページに分け、page ページ目を返す（範囲の外は端のページにそろえる）。
+
+        すべての読み取りを1つの読み取りトランザクションにまとめ、途中で保存が入っても同じ時点の値どうしで数える。
+        今月の行は開始と終了（翌月の初め）の時刻で区切って読み、日ごとの額に分けてから、今日と今月をその和として出す
+        （今月の合計と日ごとの和が必ず一致し、時計より先の時刻の行が別の日に入らない）。"""
         today_start = datetime.combine(now.astimezone(_JST).date(), datetime.min.time(), tzinfo=_JST)
+        month_start = today_start.replace(day=1)
+        next_month_start = (month_start + timedelta(days=32)).replace(day=1)
+        last_month_start = (month_start - timedelta(days=1)).replace(day=1)
         with self._read() as conn:
-            counts = dict(conn.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status").fetchall())
-            processing = conn.execute("SELECT * FROM jobs WHERE status = ? ORDER BY last_attempt_at DESC LIMIT 1",
-                                      (JobStatus.PROCESSING,)).fetchone()
-            completed = conn.execute("SELECT * FROM jobs WHERE status = ? ORDER BY completed_at DESC LIMIT ?",
-                                     (JobStatus.COMPLETED, STATUS_LIST_LIMIT)).fetchall()
-            failed = conn.execute("SELECT * FROM jobs WHERE status = ? ORDER BY completed_at DESC LIMIT ?",
-                                  (JobStatus.FAILED, STATUS_LIST_LIMIT)).fetchall()
-            # 失敗した要約の試行も、使用量が返った分は数える
-            total = conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM summary_costs").fetchone()[0]
-            today = conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM summary_costs WHERE recorded_at >= ?",
-                                 (today_start.timestamp(),)).fetchone()[0]
-            pause = self._pause_state(conn)
+            conn.execute("BEGIN")  # 読み取りのスナップショットをそろえる（WAL）
+            try:
+                counts = dict(conn.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status").fetchall())
+                processing = conn.execute("SELECT * FROM jobs WHERE status = ? ORDER BY last_attempt_at DESC LIMIT 1",
+                                          (JobStatus.PROCESSING,)).fetchone()
+                completed_total = counts.get(JobStatus.COMPLETED, 0)
+                page_count = max(1, -(-completed_total // STATUS_PAGE_SIZE))
+                page = min(max(1, page), page_count)
+                completed = conn.execute(
+                    "SELECT * FROM jobs WHERE status = ? ORDER BY completed_at DESC, seq DESC LIMIT ? OFFSET ?",
+                    (JobStatus.COMPLETED, STATUS_PAGE_SIZE, (page - 1) * STATUS_PAGE_SIZE)).fetchall()
+                failed = conn.execute("SELECT * FROM jobs WHERE status = ? ORDER BY completed_at DESC LIMIT ?",
+                                      (JobStatus.FAILED, STATUS_LIST_LIMIT)).fetchall()
+                # 失敗した要約の試行も、使用量が返った分は数える
+                total = conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM summary_costs").fetchone()[0]
+                last_month = conn.execute(
+                    "SELECT COALESCE(SUM(cost_usd), 0) FROM summary_costs WHERE recorded_at >= ? AND recorded_at < ?",
+                    (last_month_start.timestamp(), month_start.timestamp())).fetchone()[0]
+                month_rows = conn.execute(
+                    "SELECT recorded_at, cost_usd FROM summary_costs WHERE recorded_at >= ? AND recorded_at < ?",
+                    (month_start.timestamp(), next_month_start.timestamp())).fetchall()
+                # 失敗で確定した1本の費用は、その1本の試行の記録（成功・失敗の試行の両方）を合計する
+                failed_ids = [r["job_id"] for r in failed]
+                failed_costs = {}
+                if failed_ids:
+                    marks = ",".join("?" * len(failed_ids))
+                    failed_costs = dict(conn.execute(
+                        f"SELECT job_id, SUM(cost_usd) FROM summary_costs WHERE job_id IN ({marks}) GROUP BY job_id",
+                        failed_ids).fetchall())
+                pause = self._pause_state(conn)
+            finally:
+                conn.execute("COMMIT")
+        by_day = [0.0] * (next_month_start - month_start).days
+        for recorded_at, cost in month_rows:
+            day = datetime.fromtimestamp(recorded_at, _JST).day
+            by_day[day - 1] += float(cost)
         return StatusSnapshot(
             pause=pause,
             queued_count=counts.get(JobStatus.QUEUED, 0),
@@ -967,8 +1014,17 @@ class JobStore:
             processing=self._to_job(processing) if processing else None,
             recent_completed=[self._to_job(r) for r in completed],
             failed=[self._to_job(r) for r in failed],
-            cost_today_usd=float(today),
+            cost_today_usd=by_day[today_start.day - 1],
             cost_total_usd=float(total),
+            cost_month_usd=sum(by_day),
+            cost_last_month_usd=float(last_month),
+            month=month_start.month,
+            last_month=last_month_start.month,
+            cost_by_day=tuple(by_day),
+            failed_cost_usd={k: float(v) for k, v in failed_costs.items()},
+            completed_total=completed_total,
+            page=page,
+            page_count=page_count,
         )
 
 

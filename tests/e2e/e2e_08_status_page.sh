@@ -28,8 +28,8 @@ playwright-cli -s="$ME" tab-new "$URL" >/dev/null
 playwright-cli -s="$ME" snapshot > "$OUT/snapshot.txt"
 
 fail=0
-for expected in "YouTube要約ワーカー" "動作中" "待ち" "やり直し待ち" "費用（今日）" "費用（全期間）" \
-                "処理中" "最近の完了" "失敗で確定" "60秒ごとに自動で読み直します"; do
+for expected in "YouTube要約ワーカー" "動作中" "待ち" "やり直し待ち" "今月の費用" "今日" "先月" \
+                "処理中" "完了" "失敗で確定" "60秒ごとに自動で読み直します"; do
   if grep -q -- "$expected" "$OUT/snapshot.txt"; then
     echo "ある: $expected"
   else

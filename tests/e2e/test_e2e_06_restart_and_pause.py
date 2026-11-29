@@ -122,8 +122,8 @@ def test_e2e_06_exhausted_pauses_and_resumes_in_isolated_env():
         seen = _job_and_page(job_id)
         assert seen["job"]["status"] == "queued"
         assert seen["job"]["failures"] == {"caption": 0, "summary": 0, "write": 0}
-        assert "一時停止中：OpenAI の残高・利用上限切れ" in seen["page"]
-        assert "待ち</div><div class=\"num\">1本" in seen["page"]
+        assert "● 一時停止中" in seen["page"] and "OpenAI の残高・利用上限切れ" in seen["page"]
+        assert '<span class="label">待ち</span><span class="val">1本' in seen["page"]
         assert state["caption_calls"] == 1  # 字幕は保存済みなので、確かめのたびに字幕 API を呼ばない
 
         # 成功を返すように切り替え、短い確かめの間隔で自動再開し、完了まで進むことを確かめる
@@ -137,7 +137,7 @@ def test_e2e_06_exhausted_pauses_and_resumes_in_isolated_env():
             time.sleep(3)
         assert seen["job"]["failures"] == {"caption": 0, "summary": 0, "write": 0}
         assert seen["job"]["document_url"].startswith("https://docs.google.com/document/d/stubdoc")
-        assert '<p class="state-ok">動作中</p>' in seen["page"]
+        assert '<span class="pill ok">● 動作中</span>' in seen["page"]
         created = _stub("/control/state")["created"]
         assert [c["job_id"] for c in created.values()] == [job_id]  # ドキュメントは1つだけ
     finally:

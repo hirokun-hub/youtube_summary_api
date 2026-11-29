@@ -504,3 +504,73 @@ def test_js_review_a5_attempt_costs_today_and_total(store):
     store.save_summary(job_id, {}, {"cost_usd": 0.023, "seconds": 1}, T0)
     snap = store.status_snapshot(T0)
     assert snap.cost_total_usd == pytest.approx(0.029) and snap.cost_today_usd == pytest.approx(0.023)
+
+
+def test_js_cost_this_month_last_month_and_by_day(store):
+    """月は日本時間の暦で区切る（11/1 0:00 JST ＝ 10/31 15:00 UTC）。日ごとの費用は今月の分だけ。"""
+    ids = [a["job_id"] for a in add(store, 1, 2, 3, 4).accepted]
+    jst_nov1 = datetime(2026, 10, 31, 15, 0, tzinfo=timezone.utc)
+    store.save_summary(ids[0], {}, {"cost_usd": 0.01, "seconds": 1}, jst_nov1 - timedelta(seconds=1))  # 10/31 23:59 JST
+    store.save_summary(ids[1], {}, {"cost_usd": 0.02, "seconds": 1}, jst_nov1)  # 11/1 0:00 JST
+    store.save_summary(ids[2], {}, {"cost_usd": 0.04, "seconds": 1}, T0)  # 11/28
+    store.save_summary(ids[3], {}, {"cost_usd": 0.08, "seconds": 1}, datetime(2026, 9, 30, 12, tzinfo=timezone.utc))
+    snap = store.status_snapshot(T0)
+    assert (snap.month, snap.last_month) == (11, 10)
+    assert snap.cost_month_usd == pytest.approx(0.06)
+    assert snap.cost_last_month_usd == pytest.approx(0.01)
+    assert snap.cost_total_usd == pytest.approx(0.15)
+    assert len(snap.cost_by_day) == 30
+    assert snap.cost_by_day[0] == pytest.approx(0.02) and snap.cost_by_day[27] == pytest.approx(0.04)
+    assert sum(snap.cost_by_day) == pytest.approx(0.06)
+
+
+def test_js_cost_month_rolls_over_year(store):
+    snap = store.status_snapshot(datetime(2027, 1, 5, 3, tzinfo=timezone.utc))
+    assert (snap.month, snap.last_month, len(snap.cost_by_day)) == (1, 12, 31)
+
+
+def test_js_cost_snapshot_is_one_read_even_if_a_save_cuts_in(store, monkeypatch):
+    """レビュー（Middle 3）：集計の途中で別の接続が費用を保存しても、全期間・今月・今日・日ごとが同じ時点の値でそろう。"""
+    import sqlite3 as sq
+    ids = [a["job_id"] for a in add(store, 1).accepted]
+    store.save_summary(ids[0], {}, {"cost_usd": 0.02, "seconds": 1}, T0)
+    original = store._connect
+
+    class CutIn:
+        def __init__(self, conn):
+            self.conn, self.done = conn, False
+
+        def execute(self, sql, *args):
+            if not self.done and "recorded_at >= ? AND recorded_at < ?" in sql:
+                self.done = True  # 全期間を読んだあと、今月を読む前に、別の接続が1件保存する
+                other = sq.connect(store._db_path, isolation_level=None)
+                other.execute("INSERT INTO summary_costs (job_id, succeeded, cost_usd, usage_json, recorded_at)"
+                              " VALUES ('x', 1, 0.5, '{}', ?)", (T0.timestamp(),))
+                other.close()
+            return self.conn.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+    monkeypatch.setattr(store, "_connect", lambda: CutIn(original()))
+    snap = store.status_snapshot(T0)
+    monkeypatch.setattr(store, "_connect", original)
+    assert snap.cost_total_usd == pytest.approx(0.02)
+    assert snap.cost_month_usd == pytest.approx(0.02) == pytest.approx(sum(snap.cost_by_day))
+    assert snap.cost_today_usd == pytest.approx(0.02)
+    after = store.status_snapshot(T0)  # 次に読めば、割り込んだ1件も全部に入る
+    assert after.cost_total_usd == pytest.approx(0.52) and after.cost_month_usd == pytest.approx(0.52)
+
+
+def test_js_cost_month_boundary_does_not_wrap_next_month_into_day_one(store):
+    """レビュー（Middle 3）：時計が 11/30 23:59 JST のとき、12/1 0:00 JST 以降の記録は今月にも 11/1 の棒にも入らない。"""
+    ids = [a["job_id"] for a in add(store, 1, 2).accepted]
+    now = datetime(2026, 11, 30, 14, 59, tzinfo=timezone.utc)  # 11/30 23:59 JST
+    store.save_summary(ids[0], {}, {"cost_usd": 0.01, "seconds": 1}, now)
+    store.save_summary(ids[1], {}, {"cost_usd": 0.03, "seconds": 1}, now + timedelta(minutes=2))  # 12/1 0:01 JST
+    snap = store.status_snapshot(now)
+    assert snap.cost_by_day[0] == 0.0 and snap.cost_by_day[29] == pytest.approx(0.01)
+    assert snap.cost_month_usd == pytest.approx(0.01) == pytest.approx(sum(snap.cost_by_day))
+    assert snap.cost_today_usd == pytest.approx(0.01)
+    nxt = store.status_snapshot(now + timedelta(minutes=5))  # 12/1 になると、12月の分として数える
+    assert (nxt.month, nxt.cost_month_usd, nxt.cost_last_month_usd) == (12, pytest.approx(0.03), pytest.approx(0.01))
