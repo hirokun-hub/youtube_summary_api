@@ -443,6 +443,65 @@ curl http://127.0.0.1:18080/healthz                                         # Wi
    1 の 1Password の更新が済んでいるかを確かめてから、2 をやり直す
 3. 状態ページ（`https://endoke-pc.tailee48cd.ts.net:8445/`）で「動作中」に戻ったことを確かめる
 
+### AI がドキュメントを探す方法（動画 ID から）
+
+worker が作るドキュメントには、どのアプリ（ユーザーの `gws` など）からも読める**公開の札**（Drive の `properties`）`video_id` が付きます（設計書 `docs/specs/001-1_2026-11-30_動画IDで探せるドキュメント.md`）。
+見えない札（`appProperties` の `video_id`・`job_id`）は worker 専用で、`gws` からは読めません。AI は次の手順で探します。
+
+1. **動画 ID を取り出す**：URL からは worker と同じ決まり（`docs_worker/youtube_url.py` の `extract_video_id`。`watch?v=`・`youtu.be/`・`/shorts/`・`/live/`）で取り出す。YouTube の検索結果から選んだときは、結果の `video_id` をそのまま使う
+2. **形を確かめる**：`[A-Za-z0-9_-]{11}` でなければ、探さずに止まる（検索の条件に引用符などを入れないため）
+3. **範囲を絞る**：どの検索も、条件の先頭に次を付ける（保存先フォルダ「YouTube文字起こし」の直下の Google ドキュメントだけ。フォルダ ID は `docs_worker/settings.py` の `DEFAULT_DRIVE_FOLDER_ID`）。ほかのフォルダや共有されたファイルに同じ札や番号があっても選ばない
+   ```text
+   '1YLBhK4IjfjxiNkC1lTuwufOV5xN7PjQt' in parents and mimeType = 'application/vnd.google-apps.document' and trashed = false
+   ```
+4. **最後のページまでたどる**：`fields=nextPageToken,incompleteSearch,files(id,name,createdTime)` を付け、`nextPageToken` が無くなるまでたどってから判断する。途中で検索に失敗した、またはどれかのページで `incompleteSearch` が `true` なら、「確認できなかった」と伝えて止まる（「無い」「一番新しい」を決めない）。`gws` の `--page-all` は既定で10ページまでなので、`--page-limit` を十分大きくし、最後のページに `nextPageToken` が無いことも確かめる
+5. **札で探す**：1件以上なら、失敗の文書を除いたもののうち `createdTime` が一番新しい1本を使う
+   ```bash
+   ID=dQw4w9WgXcQ   # 2 で形を確かめた値だけを入れる
+   gws drive files list --page-all --page-limit 100 --params "$(cat <<EOF
+   {"q": "'1YLBhK4IjfjxiNkC1lTuwufOV5xN7PjQt' in parents and mimeType = 'application/vnd.google-apps.document' and trashed = false and properties has { key='video_id' and value='$ID' }",
+    "fields": "nextPageToken,incompleteSearch,files(id,name,createdTime)", "pageSize": 100}
+   EOF
+   )"
+   ```
+   - **失敗の文書の見分け方**：名前が `【文字起こし失敗】` か `【要約失敗】` で始まり、**かつ**本文の冒頭（題名の見出しと情報の行のすぐ下）に「⚠ この動画は文字起こしに失敗しました。」か「⚠ この動画は要約に失敗しました。」があるもの。名前の頭が合っても本文にこの表示が無ければ、正常な要約として扱う（題名が「【解説】…」「【要約失敗】の対処法」などの動画があるため）。本文を読むのは、名前の頭が合ったときだけでよい
+   - **本文の書き出し方**：文書は持ち主だけが読めるので、`/tmp/doc.txt` のような決まった場所には書き出さない（`umask 022` のままだと `0644` になり、ほかのアカウントからも読める）。実行ごとに `mktemp -d` で作った自分だけのフォルダへ `umask 077` で書き出し、書き出せたときだけ読み、書き出せなければ「確認できなかった」として0でない終わりのコードで止まり、終わったら消す（2026-11-30 実測：フォルダ `0700`・ファイル `0600`、終わったあとに残るファイル 0件。書き出しに失敗したときはファイルが作られない）
+     ```bash
+     DOC_ID='ここに札・全文検索で見つけた文書ID'
+     (
+       umask 077
+       dir=$(mktemp -d) || exit 1
+       trap 'rm -rf "$dir"' EXIT
+       if ! gws drive files export --params "{\"fileId\": \"$DOC_ID\", \"mimeType\": \"text/plain\"}" -o "$dir/doc.txt" >/dev/null; then
+         echo "本文を書き出せなかったので、確認できなかった" >&2   # 「失敗の表示が無い」と取り違えない
+         exit 1
+       fi
+       head -n 30 "$dir/doc.txt"   # 冒頭の失敗の表示や「動画URL」の欄を読む
+     )
+     ```
+   - 全部が失敗の文書なら、「その動画は失敗で終わった」と伝える
+6. **札で0件なら全文検索**：最後のページまでたどって0件のときだけ、3 の条件に `and fullText contains '$ID'` を付けて探す（4 と同じく全ページ）。見つかった文書を開き、「動画URL」の欄の動画 ID が同じものだけを残す（概要欄でその動画を紹介しているだけの文書を除く。n8n 時代の文書はこちらで見つかる）。残ったものから、5 と同じ決まりで1本を選ぶ
+7. **それでも無ければ**「この動画の文書はまだ無い」と伝える
+
+### 前に作った文書に公開の札を足す（足し込み）
+
+公開の札を付ける前に worker が作った文書（約45本）に、あとから札を足します。書くのは、worker の DB に文書 ID があり（状態は問わない）、
+見えない札の `video_id` と `job_id` が DB の同じ行と**両方**同じ文書だけです（n8n 時代の文書には見えない札が無いので書かれません）。
+足すのは公開の札 `video_id` だけで、名前・中身・見えない札・共有設定には触れません。worker の起動中に動かしてもかまいません。
+
+```bash
+# 1. 下見（何も書かない）。「書く予定／済み／飛ばした（理由）」と合計が出る
+docker compose -f docker-compose.yml -f compose.worker.yml exec -T worker python -m docs_worker.backfill_video_id_property
+
+# 2. 下見の結果を持ち主に見せ、許可を得てから書く（本番のドライブへの書き込み）
+docker compose -f docker-compose.yml -f compose.worker.yml exec -T worker python -m docs_worker.backfill_video_id_property --apply
+```
+
+- 出力のドキュメント ID は先頭4文字＋桁数だけです。終わりのコードは 0（最後まで進んだ）・1（止まった）・2（設定が足りない、または DB か jobs の表が無いので始められない。DB は読むだけで開き、作らない）
+- 書いたあとは読み直し、公開の札が付いたこと、見えない札全体とほかの公開の札が書く前と同じことを確かめます。違えば（または Google の許可切れ・OAuth クライアントが断られた `invalid_client` などなら）**その場で止まり、残りは書きません**。書いた応答が通信断・5xx で成否が分からないときも、同じ文書を読み直して決めます（読み直せなければ止まります）。理由を確かめてから動かし直します
+- 何度動かしても、済んだ分は「済み」で飛ばします。公開の札がすでに別の値の文書は書き換えずに「飛ばした（公開の札が違う）」になります
+- 反映の前に作成の結果が分からないまま（作成中・結果不明で DB に文書 ID が無い）の1本があれば、worker の照合で文書 ID が決まったあとに、もう一度 下見 → 許可 → `--apply` を行います
+
 ---
 
 ## テスト
