@@ -95,6 +95,13 @@ class DocumentDraft:
 
 
 @dataclass(frozen=True)
+class DocumentTags:
+    """Drive のファイルの札（設計書001-1 §6-2）。private は appProperties、public は properties（無ければ空）。"""
+    private: dict
+    public: dict
+
+
+@dataclass(frozen=True)
 class FoundFile:
     id: str
     created_time: str  # RFC 3339（Drive の createdTime）

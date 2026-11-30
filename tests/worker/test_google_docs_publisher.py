@@ -81,7 +81,8 @@ def test_gp_create_request_shape():
     body = kwargs["data"].decode("utf-8")
     meta = json.loads(body.split("\r\n\r\n", 1)[1].split("\r\n--", 1)[0])
     assert meta == {"name": DRAFT.name, "mimeType": "application/vnd.google-apps.document",
-                    "parents": ["FOLDER"], "appProperties": {"video_id": VID, "job_id": JOB_ID}}
+                    "parents": ["FOLDER"], "appProperties": {"video_id": VID, "job_id": JOB_ID},
+                    "properties": {"video_id": VID}}
     assert "Content-Type: text/html; charset=UTF-8" in body and DRAFT.html in body
     token_data = session.token_calls[0][1]["data"]
     assert token_data["grant_type"] == "refresh_token"
@@ -528,3 +529,127 @@ def test_gp_finish_layout_end_index_read_failure_is_layout_failure(failure, kind
     with pytest.raises(GoogleError) as info:
         publisher(session).finish_layout("DOC1", DRAFT.thumbnail_candidates)
     assert info.value.kind == kind
+
+
+# --- 設計書001-1 step 1-1：公開の札（properties） ---
+
+DOC = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd"
+
+
+def test_gp_001_1_create_has_public_video_id_only():
+    """作るときのメタデータに、見えない札（video_id・job_id）と公開の札（video_id だけ）の両方が入る。"""
+    session = FakeSession(requests_=[resp(200, {"id": "DOC1"})])
+    publisher(session).create_document(DRAFT, JOB_ID)
+    body = session.request_calls[0][2]["data"].decode("utf-8")
+    meta = json.loads(body.split("\r\n\r\n", 1)[1].split("\r\n--", 1)[0])
+    assert meta["appProperties"] == {"video_id": VID, "job_id": JOB_ID}
+    assert meta["properties"] == {"video_id": VID}  # job_id は公開の札に入れない
+
+
+def test_gp_001_1_read_tags_request_shape_and_values():
+    payload = {"appProperties": {"video_id": VID, "job_id": JOB_ID, "x": "1"}, "properties": {"video_id": VID}}
+    session = FakeSession(requests_=[resp(200, payload)])
+    tags = publisher(session).read_tags(DOC)
+    method, url, kwargs = session.request_calls[0]
+    assert method == "GET" and url == f"http://drive/files/{DOC}"
+    assert kwargs["params"]["fields"] == "appProperties,properties"
+    assert kwargs["params"]["supportsAllDrives"] == "true"
+    assert tags.private == {"video_id": VID, "job_id": JOB_ID, "x": "1"}
+    assert tags.public == {"video_id": VID}
+
+
+def test_gp_001_1_read_tags_without_tags_is_empty_dicts():
+    session = FakeSession(requests_=[resp(200, {})])
+    tags = publisher(session).read_tags(DOC)
+    assert tags.private == {} and tags.public == {}
+
+
+@pytest.mark.parametrize("status,reason,kind", [
+    (404, "notFound", GoogleError.PERMANENT),
+    (403, "insufficientFilePermissions", GoogleError.PERMANENT),
+    (403, "userRateLimitExceeded", GoogleError.TRANSIENT),
+    (429, "rateLimitExceeded", GoogleError.TRANSIENT),
+    (503, None, GoogleError.TRANSIENT),
+])
+def test_gp_001_1_read_tags_error_kinds(status, reason, kind):
+    payload = {"error": {"errors": [{"reason": reason}]}} if reason else {}
+    session = FakeSession(requests_=[resp(status, payload)])
+    with pytest.raises(GoogleError) as info:
+        publisher(session).read_tags(DOC)
+    assert info.value.kind == kind
+
+
+def test_gp_001_1_read_tags_network_failure_is_transient():
+    session = FakeSession(requests_=[requests.ConnectionError("x")])
+    with pytest.raises(GoogleError) as info:
+        publisher(session).read_tags(DOC)
+    assert info.value.kind == GoogleError.TRANSIENT
+
+
+def test_gp_001_1_read_tags_invalid_json_is_transient():
+    session = FakeSession(requests_=[resp(200, ValueError("bad"))])
+    with pytest.raises(GoogleError) as info:
+        publisher(session).read_tags(DOC)
+    assert info.value.kind == GoogleError.TRANSIENT
+
+
+def test_gp_001_1_add_public_video_id_sends_properties_only():
+    session = FakeSession(requests_=[resp(200, {"id": DOC})])
+    publisher(session).add_public_video_id(DOC, VID)
+    method, url, kwargs = session.request_calls[0]
+    assert method == "PATCH" and url == f"http://drive/files/{DOC}"
+    assert kwargs["json"] == {"properties": {"video_id": VID}}  # 名前・中身・appProperties は送らない
+    assert "data" not in kwargs
+    assert kwargs["params"]["supportsAllDrives"] == "true"
+
+
+@pytest.mark.parametrize("status,reason,kind", [
+    (403, "userRateLimitExceeded", GoogleError.TRANSIENT),
+    (403, "insufficientFilePermissions", GoogleError.PERMANENT),
+    (429, "rateLimitExceeded", GoogleError.TRANSIENT),
+    (400, "invalid", GoogleError.PERMANENT),
+    (404, "notFound", GoogleError.PERMANENT),
+    (500, None, GoogleError.TRANSIENT),
+])
+def test_gp_001_1_add_public_video_id_error_kinds_same_as_drive(status, reason, kind):
+    payload = {"error": {"errors": [{"reason": reason}]}} if reason else {}
+    session = FakeSession(requests_=[resp(status, payload)])
+    with pytest.raises(GoogleError) as info:
+        publisher(session).add_public_video_id(DOC, VID)
+    assert info.value.kind == kind
+
+
+def test_gp_001_1_add_public_video_id_network_failure_is_transient():
+    session = FakeSession(requests_=[requests.Timeout("t")])
+    with pytest.raises(GoogleError) as info:
+        publisher(session).add_public_video_id(DOC, VID)
+    assert info.value.kind == GoogleError.TRANSIENT
+
+
+def test_gp_001_1_tag_operations_auth_expired():
+    session = FakeSession(token=[resp(400, {"error": "invalid_grant"})], requests_=[resp(200, {})])
+    with pytest.raises(GoogleError) as info:
+        publisher(session).read_tags(DOC)
+    assert info.value.kind == GoogleError.AUTH_EXPIRED
+    with pytest.raises(GoogleError) as info:
+        publisher(session).add_public_video_id(DOC, VID)
+    assert info.value.kind == GoogleError.AUTH_EXPIRED
+    assert session.request_calls == []
+
+
+@pytest.mark.parametrize("bad", ["abc'def", "short", "x" * 12, ""])
+def test_gp_001_1_add_public_video_id_rejects_bad_video_id(bad):
+    session = FakeSession(requests_=[resp(200, {})])
+    with pytest.raises(ValueError):
+        publisher(session).add_public_video_id(DOC, bad)
+    assert session.request_calls == []
+
+
+@pytest.mark.parametrize("bad", ["../files", "a/b", "a?b", ""])
+def test_gp_001_1_tag_operations_reject_bad_document_id(bad):
+    session = FakeSession(requests_=[resp(200, {})])
+    with pytest.raises(ValueError):
+        publisher(session).read_tags(bad)
+    with pytest.raises(ValueError):
+        publisher(session).add_public_video_id(bad, VID)
+    assert session.request_calls == []

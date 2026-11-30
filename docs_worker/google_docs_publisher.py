@@ -1,9 +1,10 @@
 """GoogleDocsPublisher：DocumentDraft を Google ドキュメントにする（設計書001 §5-2・§5-3・§6-2）。
 
 手順：リフレッシュトークンでアクセストークンを得る（期限まで使い回す）→ Drive multipart アップロードで HTML を
-Google ドキュメントに変換（appProperties に video_id と job_id）→ Docs batchUpdate で PAGELESS → サムネイルを index 1 に挿入。
+Google ドキュメントに変換（appProperties に video_id と job_id、properties に video_id）→ Docs batchUpdate で PAGELESS → サムネイルを index 1 に挿入。
 失敗は「Google 許可切れ」「一時的な失敗」「待っても直らない失敗」の3つに分けて GoogleError で知らせる。
 作成要求では、さらに「結果不明」（応答なし・5xx）を creation_unknown で知らせる。
+公開の札（properties の video_id）は、どのアプリ（ユーザーの gws）からも読める。AI が動画 ID で文書を探すため（設計書001-1）。
 """
 
 import json
@@ -14,7 +15,7 @@ import uuid
 
 import requests
 
-from docs_worker.models import DocumentDraft, FoundFile, SearchResult, parse_retry_after
+from docs_worker.models import DocumentDraft, DocumentTags, FoundFile, SearchResult, parse_retry_after
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,8 @@ THUMBNAIL_INSERT_ATTEMPTS = 3  # 版が変わって断られたら、画像の�
 TOKEN_REFRESH_MARGIN_SECONDS = 60
 SEARCH_PAGE_SIZE = 100
 DRIVE_TRANSIENT_403_REASONS = frozenset({"userRateLimitExceeded", "rateLimitExceeded"})
+_VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+_DOCUMENT_ID_RE = re.compile(r"[A-Za-z0-9_-]+")  # URL の道に入れるので、ほかの文字は断る
 _JOB_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
@@ -174,6 +177,8 @@ class GoogleDocsPublisher:
             "mimeType": GOOGLE_DOC_MIME,
             "parents": [self._folder_id],
             "appProperties": {"video_id": draft.video_id, "job_id": job_id},
+            # 公開の札は動画 ID だけ（job_id など内部の値は入れない。設計書001-1 §5-1）
+            "properties": {"video_id": draft.video_id},
         }
         boundary = f"docs-worker-{uuid.uuid4().hex}"
         body = (
@@ -352,6 +357,44 @@ class GoogleDocsPublisher:
                 rejected_revision = revision_id
         logger.warning("サムネイルを入れられませんでした（完成扱い）")
         return False
+
+    # --- 札（設計書001-1 §6-2） ---
+
+    @staticmethod
+    def _file_url_id(document_id: str) -> str:
+        if not _DOCUMENT_ID_RE.fullmatch(document_id or ""):
+            raise ValueError("document_id の形が正しくありません")
+        return document_id
+
+    def read_tags(self, document_id: str) -> DocumentTags:
+        """見えない札（appProperties）全体と公開の札（properties）全体を読む。無ければ空の辞書。"""
+        url = f"{self._drive}/files/{self._file_url_id(document_id)}"
+        params = {"fields": "appProperties,properties", "supportsAllDrives": "true"}
+        try:
+            response = self._send("GET", url, params=params, timeout=API_TIMEOUT)
+        except requests.RequestException:
+            raise GoogleError(GoogleError.TRANSIENT, None, "network") from None
+        if response.status_code != 200:
+            raise classify_drive_error(response)
+        try:
+            data = response.json() or {}
+        except ValueError:
+            raise GoogleError(GoogleError.TRANSIENT, response.status_code, "invalid_json") from None
+        return DocumentTags(private=dict(data.get("appProperties") or {}), public=dict(data.get("properties") or {}))
+
+    def add_public_video_id(self, document_id: str, video_id: str) -> None:
+        """公開の札 video_id だけを足す。名前・中身・appProperties は送らない。"""
+        url = f"{self._drive}/files/{self._file_url_id(document_id)}"
+        if not _VIDEO_ID_RE.fullmatch(video_id or ""):
+            raise ValueError("video_id の形が正しくありません")
+        params = {"fields": "id", "supportsAllDrives": "true"}
+        try:
+            response = self._send("PATCH", url, params=params, json={"properties": {"video_id": video_id}},
+                                  timeout=API_TIMEOUT)
+        except requests.RequestException:
+            raise GoogleError(GoogleError.TRANSIENT, None, "network") from None
+        if response.status_code != 200:
+            raise classify_drive_error(response)
 
     # --- 照合 ---
 
