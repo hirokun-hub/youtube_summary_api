@@ -11,6 +11,7 @@ import json
 import os
 import shlex
 import subprocess
+import tempfile
 import time
 
 import requests
@@ -103,11 +104,27 @@ def save_state(key: str, value) -> None:
     except FileNotFoundError:
         state = {}
     state[key] = value
-    # job_id などの内部の識別子が入るので、ほかのアカウントから読めないよう 0600 で書く（前からあるファイルも直す）
-    fd = os.open(STATE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=1)
+    write_private_json(STATE_FILE, state)
+
+
+def write_private_json(path: str | os.PathLike, value) -> None:
+    """持ち主だけが読める（0600）一時ファイルに書き切ってから置き換える。
+
+    job_id などの内部の識別子が入るので、ほかのアカウントから読めないようにする（前からあるファイルの権限も直る）。
+    書く途中で失敗しても、前からあるファイルの中身は残る（ほかの e2e の値を失わない）。
+    """
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".e2e-state-", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def load_state(key: str):

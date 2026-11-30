@@ -7,19 +7,21 @@
   3. 書いた後：全件の札と、3本の指紋が同じこと、n8n 時代の3本に札が無いこと、もう一度動かすと書く予定が0本
        .venv/bin/python -m pytest -m e2e tests/e2e/test_e2e_001_1_02_backfill_property.py -s -k after
 指紋（名前・本文・書式などのハッシュ）は worker のコンテナの中で計算し、文書の中身はコンテナの外へ出さない。
-書く前の指紋と文書 ID は、自分だけが読めるフォルダ（0700）のファイル（0600）に残し、書いた後の比べが終わったら消す
-（E2E_001_1_02_STATE_DIR で場所を変えられる。既定は ~/.cache/youtube_docs_worker_e2e）。
+書く前の指紋と文書 ID は、自分だけが読めるフォルダ（0700）のファイル（0600）に残し、書いた後の確かめに合格したら消す。
+足し込みのあとでは書く前の指紋を作り直せないので、通信の失敗などで途中で止まったときや不合格のときは残し、同じ指紋で動かし直せる。
+フォルダは E2E_001_1_02_STATE_DIR（既定 ~/.cache）の下に専用の youtube_docs_worker_e2e_001_1_02 を作る。指定した場所の権限は変えない。
 """
 
 import json
 import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from tests.e2e._worker_helpers import _GOOGLE_PRELUDE, PROD_COMPOSE, exec_python, sh, worker_db_rows
+from tests.e2e._worker_helpers import _GOOGLE_PRELUDE, PROD_COMPOSE, exec_python, sh, worker_db_rows, write_private_json
 from tests.e2e.test_e2e_001_1_01_new_document_property import FOLDER_ID, gws_search_by_property
 
 pytestmark = pytest.mark.e2e
@@ -71,20 +73,32 @@ def mask(document_id: str) -> str:
     return f"{document_id[:4]}…（{len(document_id)}桁）"
 
 
+STATE_DIR_NAME = "youtube_docs_worker_e2e_001_1_02"
+
+
 def state_path() -> Path:
-    base = Path(os.getenv("E2E_001_1_02_STATE_DIR") or Path.home() / ".cache" / "youtube_docs_worker_e2e")
-    return base / "e2e_001_1_02.json"
+    base = Path(os.getenv("E2E_001_1_02_STATE_DIR") or Path.home() / ".cache")
+    return base / STATE_DIR_NAME / "e2e_001_1_02.json"
+
+
+def _private_dir() -> Path:
+    """専用のフォルダを 0700 で作る。前からあって持ち主だけのものでなければ、何も変えずに止まる。"""
+    folder = state_path().parent
+    folder.parent.mkdir(parents=True, exist_ok=True)  # 指定した場所（無ければ作る。前からあれば権限は変えない）
+    try:
+        folder.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise AssertionError(f"状態を残すフォルダ {folder} が、自分だけが使えるフォルダ（0700）ではありません")
+    return folder
 
 
 def save_private_state(value: dict) -> None:
     """自分だけが読めるフォルダ（0700）に、自分だけが読めるファイル（0600）で残す。"""
-    path = state_path()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(value, f, ensure_ascii=False)
+    _private_dir()
+    write_private_json(state_path(), value)
 
 
 def load_private_state() -> dict:
@@ -129,10 +143,8 @@ def test_e2e_001_1_02_before():
 
 def test_e2e_001_1_02_after():
     state = load_private_state()
-    try:
-        _check_after(state)
-    finally:
-        delete_private_state()  # 比べ終わったら、文書 ID と指紋を残さない
+    _check_after(state)
+    delete_private_state()  # 合格したら、文書 ID と指紋を残さない（途中で止まったときは、動かし直せるよう残す）
 
 
 def _check_after(state: dict) -> None:
