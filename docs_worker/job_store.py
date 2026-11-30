@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from docs_worker.models import SearchResult
 
@@ -195,6 +196,14 @@ class CheckOutcome:
 
 
 @dataclass(frozen=True)
+class TaggableDocument:
+    """公開の札を足す対象の1本（設計書001-1 §6-2）。"""
+    job_id: str
+    video_id: str
+    document_id: str
+
+
+@dataclass(frozen=True)
 class PauseState:
     paused: bool
     reason: str | None = None
@@ -299,11 +308,21 @@ def _dumps(value) -> str | None:
     return None if value is None else json.dumps(value, ensure_ascii=False)
 
 
+class StoreUnavailable(RuntimeError):
+    """読むだけで開くとき、DB か jobs の表が無い（パスの誤りを「対象0本」と取り違えないため）。"""
+
+
 class JobStore:
-    def __init__(self, db_path: str | Path, pause_probe_interval_seconds: float = DEFAULT_PAUSE_PROBE_INTERVAL_SECONDS):
+    def __init__(self, db_path: str | Path, pause_probe_interval_seconds: float = DEFAULT_PAUSE_PROBE_INTERVAL_SECONDS,
+                 read_only: bool = False):
+        """read_only=True なら、今ある DB を SQLite の mode=ro で開く。ファイルも表も作らない（設計書001-1 の足し込み用）。"""
         self._db_path = str(db_path)
         self._probe_interval = float(pause_probe_interval_seconds)
         self._lock = threading.Lock()
+        self._read_only = read_only
+        if read_only:
+            self._check_readable()
+            return
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         conn = self._connect()
@@ -316,11 +335,31 @@ class JobStore:
     # --- 接続 ---
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path, timeout=10, isolation_level=None, check_same_thread=False)
+        if self._read_only:
+            conn = sqlite3.connect(f"file:{quote(self._db_path)}?mode=ro", uri=True, timeout=10,
+                                   isolation_level=None, check_same_thread=False)
+        else:
+            conn = sqlite3.connect(self._db_path, timeout=10, isolation_level=None, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        if not self._read_only:
+            conn.execute("PRAGMA synchronous=NORMAL")
         return conn
+
+    def _check_readable(self) -> None:
+        if self._db_path == ":memory:" or not Path(self._db_path).is_file():
+            raise StoreUnavailable("DB のファイルがありません")
+        try:
+            conn = self._connect()
+            try:
+                found = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'jobs'").fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            raise StoreUnavailable("DB を開けません") from None
+        if not found:
+            raise StoreUnavailable("DB に jobs の表がありません")
 
     @contextmanager
     def _tx(self):
@@ -954,6 +993,16 @@ class JobStore:
                 rows += conn.execute(f"SELECT * FROM jobs WHERE job_id IN ({placeholders})", tuple(chunk)).fetchall()
         rows.sort(key=lambda r: r["seq"])
         return [self._to_job(row) for row in rows]
+
+    def documents_to_tag(self) -> list[TaggableDocument]:
+        """文書 ID のあるすべての1本を、状態にかかわらず作った順に返す（読むだけ。設計書001-1 §6-2）。
+
+        処理中・やり直し待ちの1本も入れる。再開すると保存した文書を使って完了するので、札が無いまま残さないため。"""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT job_id, video_id, document_id FROM jobs WHERE document_id IS NOT NULL AND document_id != '' "
+                "ORDER BY seq").fetchall()
+        return [TaggableDocument(r["job_id"], r["video_id"], r["document_id"]) for r in rows]
 
     def get_job(self, job_id: str) -> Job:
         with self._read() as conn:

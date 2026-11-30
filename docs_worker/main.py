@@ -22,21 +22,30 @@ from docs_worker.web import create_app
 logger = logging.getLogger("docs_worker")
 
 
+def build_store(settings: WorkerSettings) -> JobStore:
+    return JobStore(settings.db_path, pause_probe_interval_seconds=settings.pause_probe_interval_seconds)
+
+
+def build_publisher(settings: WorkerSettings) -> GoogleDocsPublisher:
+    secrets = settings.secrets
+    return GoogleDocsPublisher(
+        secrets.google_oauth_client_id, secrets.google_oauth_client_secret, secrets.google_refresh_token,
+        settings.drive_folder_id,
+        token_url=settings.google_oauth_token_url,
+        drive_base_url=settings.google_drive_api_base_url,
+        upload_base_url=settings.google_drive_upload_base_url,
+        docs_base_url=settings.google_docs_api_base_url,
+    )
+
+
 def build(settings: WorkerSettings):
-    store = JobStore(settings.db_path, pause_probe_interval_seconds=settings.pause_probe_interval_seconds)
+    store = build_store(settings)
     secrets = settings.secrets
     runner = JobRunner(
         store,
         CaptionClient(settings.caption_api_url, secrets.caption_api_key),
         Summarizer(secrets.openai_api_key, base_url=settings.openai_api_base_url),
-        GoogleDocsPublisher(
-            secrets.google_oauth_client_id, secrets.google_oauth_client_secret, secrets.google_refresh_token,
-            settings.drive_folder_id,
-            token_url=settings.google_oauth_token_url,
-            drive_base_url=settings.google_drive_api_base_url,
-            upload_base_url=settings.google_drive_upload_base_url,
-            docs_base_url=settings.google_docs_api_base_url,
-        ),
+        build_publisher(settings),
         settings.jpy_per_usd,
         interval_seconds=settings.pacer_interval_seconds,
     )

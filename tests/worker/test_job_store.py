@@ -574,3 +574,110 @@ def test_js_cost_month_boundary_does_not_wrap_next_month_into_day_one(store):
     assert snap.cost_today_usd == pytest.approx(0.01)
     nxt = store.status_snapshot(now + timedelta(minutes=5))  # 12/1 になると、12月の分として数える
     assert (nxt.month, nxt.cost_month_usd, nxt.cost_last_month_usd) == (12, pytest.approx(0.03), pytest.approx(0.01))
+
+
+# --- 設計書001-1 step 2-1：札を足す対象 ---
+
+def _make_failed_document(store, job_id, t):
+    assert store.claim_next(at(t)).job_id == job_id
+    store.record_failure(job_id, Stage.CAPTION, {"error_code": "E"}, at(t + 1))
+    assert store.claim_next(at(t + 100)).job_id == job_id
+    assert store.record_failure(job_id, Stage.CAPTION, {"error_code": "E"}, at(t + 101)) \
+        == FailureOutcome.MAKE_FAILURE_DOCUMENT
+    store.mark_document_creation_started(job_id, DocKind.CAPTION_FAILED, at(t + 102))
+    store.save_document_id(job_id, f"fail-{job_id[:4]}", at(t + 103))
+    store.complete(job_id, {}, at(t + 104))
+
+
+def test_js_001_1_documents_to_tag_returns_each_status_and_skips_without_document(tmp_path):
+    from docs_worker.job_store import TaggableDocument
+    store = JobStore(tmp_path / "w.db")
+    # 1本ずつ順に受け付けて状態を作る（作った順 = 受付の順）
+    a = add(store, 1).accepted[0]["job_id"]
+    _make_failed_document(store, a, 0)                       # 失敗で確定（失敗の文書あり）
+    assert store.get_job(a).status == JobStatus.FAILED
+
+    b = add(store, 2, now=at(1000)).accepted[0]["job_id"]
+    assert store.claim_next(at(1000)).job_id == b
+    store.save_document_id(b, "doc-b", at(1001))
+    store.complete(b, {}, at(1002))                         # 完了
+
+    c = add(store, 3, now=at(2000)).accepted[0]["job_id"]
+    assert store.claim_next(at(2000)).job_id == c
+    store.save_document_id(c, "doc-c", at(2001))
+    store.record_failure(c, Stage.FINISH, {"error_code": "D400"}, at(2002))
+    assert store.get_job(c).status == JobStatus.RETRY_WAIT  # やり直し待ち
+
+    d = add(store, 4, now=at(3000)).accepted[0]["job_id"]
+    assert store.claim_next(at(3000)).job_id == d
+    store.save_document_id(d, "doc-d", at(3001))
+    assert store.get_job(d).status == JobStatus.PROCESSING  # 処理中
+
+    e = add(store, 5, now=at(3100)).accepted[0]["job_id"]   # 待ち・文書 ID なし（対象にしない）
+    f = add(store, 6, now=at(3200)).accepted[0]["job_id"]
+    store.claim_next(at(3200))  # e か f を処理中にする（どちらも文書 ID なし）
+
+    got = store.documents_to_tag()
+    assert got == [
+        TaggableDocument(job_id=a, video_id=vid(1), document_id=f"fail-{a[:4]}"),
+        TaggableDocument(job_id=b, video_id=vid(2), document_id="doc-b"),
+        TaggableDocument(job_id=c, video_id=vid(3), document_id="doc-c"),
+        TaggableDocument(job_id=d, video_id=vid(4), document_id="doc-d"),
+    ]
+    assert e not in [t.job_id for t in got] and f not in [t.job_id for t in got]
+
+
+def test_js_001_1_processing_document_stays_after_completion(store):
+    """文書 ID のある処理中の1本が、あとで同じ文書 ID で完了しても、対象から外れない。"""
+    job_id = add(store, 1).accepted[0]["job_id"]
+    store.claim_next(at(0))
+    store.save_document_id(job_id, "doc1", at(1))
+    before = store.documents_to_tag()
+    store.complete(job_id, {}, at(2))
+    after = store.documents_to_tag()
+    assert [t.document_id for t in before] == ["doc1"] == [t.document_id for t in after]
+    assert after[0].job_id == job_id and after[0].video_id == vid(1)
+
+
+def test_js_001_1_documents_to_tag_is_read_only(store):
+    job_id = add(store, 1).accepted[0]["job_id"]
+    store.claim_next(at(0))
+    store.save_document_id(job_id, "doc1", at(1))
+    snapshot = store.get_job(job_id)
+    store.documents_to_tag()
+    assert store.get_job(job_id) == snapshot
+
+
+# --- 設計書001-1 レビュー (A) 指摘3：読むだけで開く ---
+
+def test_js_001_1_read_only_missing_db_is_not_created(tmp_path):
+    from docs_worker.job_store import StoreUnavailable
+    path = tmp_path / "missing" / "worker.db"
+    with pytest.raises(StoreUnavailable):
+        JobStore(path, read_only=True)
+    assert not path.exists() and not path.parent.exists()
+
+
+def test_js_001_1_read_only_without_jobs_table(tmp_path):
+    import sqlite3
+    from docs_worker.job_store import StoreUnavailable
+    path = tmp_path / "x.db"
+    sqlite3.connect(path).close()
+    with pytest.raises(StoreUnavailable):
+        JobStore(path, read_only=True)
+    conn = sqlite3.connect(path)
+    assert conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0  # 表を作っていない
+    conn.close()
+
+
+def test_js_001_1_read_only_reads_and_cannot_write(tmp_path):
+    import sqlite3
+    path = tmp_path / "worker.db"
+    writer = JobStore(path)
+    job_id = add(writer, 1).accepted[0]["job_id"]
+    writer.claim_next(at(0))
+    writer.save_document_id(job_id, "doc1", at(1))
+    reader = JobStore(path, read_only=True)
+    assert [t.document_id for t in reader.documents_to_tag()] == ["doc1"]
+    with pytest.raises(sqlite3.OperationalError):
+        add(reader, 2)
