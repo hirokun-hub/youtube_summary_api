@@ -1,0 +1,22 @@
+[
+  {"query": "海外のAI情報、YouTubeで最近の良さげなの探して要点まとめといて", "should_trigger": true},
+  {"query": "Kubernetesのオペレーターパターンを解説してる動画ないかな。分かりやすいの何本か文字起こししてほしい", "should_trigger": true},
+  {"query": "この動画 https://www.youtube.com/watch?v=ny4HBk9q68c 文字起こしして要約ちょうだい", "should_trigger": true},
+  {"query": "前に文字起こししたiPad Proの動画あったよね？あれ何て言ってたかもう一回教えて", "should_trigger": true},
+  {"query": "ドライブのYouTube文字起こしフォルダから、Fargateの話してるやつの要点だけ抜き出して", "should_trigger": true},
+  {"query": "ジェンスン・フアンのNVIDIA復帰について、海外でどう言われてるか動画で調べて", "should_trigger": true},
+  {"query": "Claude Codeのスキルの作り方、英語圏の動画でいいのあったら教えて。文字起こしもお願い", "should_trigger": true},
+  {"query": "マコなり社長の最新の動画、何て言ってたか知りたい", "should_trigger": true},
+  {"query": "動画で勉強したいんだけど、Rustの所有権の解説で評判いいやつ探してくれる？", "should_trigger": true},
+  {"query": "さっき送った動画の文字起こし終わった？終わってたら中身と費用も教えて", "should_trigger": true},
+  {"query": "YouTubeの再生履歴をまとめて消す方法教えて", "should_trigger": false},
+  {"query": "YouTubeに自分の動画を上げるとき、タイトルとサムネの付け方のコツは？", "should_trigger": false},
+  {"query": "youtube_summary_api の tests/test_search_service.py が落ちてるから直して", "should_trigger": false},
+  {"query": "この議事録のGoogleドキュメント要約して https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit", "should_trigger": false},
+  {"query": "手元のmeeting.mp3をWhisperで文字起こしするPythonスクリプト書いて", "should_trigger": false},
+  {"query": "AWS Fargateの料金体系をウェブで調べて、EC2と比べた表にして", "should_trigger": false},
+  {"query": "文書化ワーカーの状態ページ、iPhoneで費用の行が崩れるから直したい", "should_trigger": false},
+  {"query": "YouTube Data API のクォータ上限を引き上げる申請ってどうやるの？", "should_trigger": false},
+  {"query": "iPhoneのショートカットでYouTubeの共有から送る設定、鍵のヘッダが効いてないみたい", "should_trigger": false},
+  {"query": "ニコニコ動画のランキングを毎日取ってくるスクレイパーを作って", "should_trigger": false}
+]
