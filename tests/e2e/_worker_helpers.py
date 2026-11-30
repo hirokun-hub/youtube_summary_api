@@ -103,7 +103,10 @@ def save_state(key: str, value) -> None:
     except FileNotFoundError:
         state = {}
     state[key] = value
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+    # job_id などの内部の識別子が入るので、ほかのアカウントから読めないよう 0600 で書く（前からあるファイルも直す）
+    fd = os.open(STATE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=1)
 
 

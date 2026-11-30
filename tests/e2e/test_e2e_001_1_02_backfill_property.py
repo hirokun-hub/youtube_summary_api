@@ -7,16 +7,19 @@
   3. 書いた後：全件の札と、3本の指紋が同じこと、n8n 時代の3本に札が無いこと、もう一度動かすと書く予定が0本
        .venv/bin/python -m pytest -m e2e tests/e2e/test_e2e_001_1_02_backfill_property.py -s -k after
 指紋（名前・本文・書式などのハッシュ）は worker のコンテナの中で計算し、文書の中身はコンテナの外へ出さない。
+書く前の指紋と文書 ID は、自分だけが読めるフォルダ（0700）のファイル（0600）に残し、書いた後の比べが終わったら消す
+（E2E_001_1_02_STATE_DIR で場所を変えられる。既定は ~/.cache/youtube_docs_worker_e2e）。
 """
 
 import json
+import os
 import re
 import subprocess
+from pathlib import Path
 
 import pytest
 
-from tests.e2e._worker_helpers import (_GOOGLE_PRELUDE, PROD_COMPOSE, exec_python, load_state, save_state, sh,
-                                       worker_db_rows)
+from tests.e2e._worker_helpers import _GOOGLE_PRELUDE, PROD_COMPOSE, exec_python, sh, worker_db_rows
 from tests.e2e.test_e2e_001_1_01_new_document_property import FOLDER_ID, gws_search_by_property
 
 pytestmark = pytest.mark.e2e
@@ -68,6 +71,42 @@ def mask(document_id: str) -> str:
     return f"{document_id[:4]}…（{len(document_id)}桁）"
 
 
+def state_path() -> Path:
+    base = Path(os.getenv("E2E_001_1_02_STATE_DIR") or Path.home() / ".cache" / "youtube_docs_worker_e2e")
+    return base / "e2e_001_1_02.json"
+
+
+def save_private_state(value: dict) -> None:
+    """自分だけが読めるフォルダ（0700）に、自分だけが読めるファイル（0600）で残す。"""
+    path = state_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(value, f, ensure_ascii=False)
+
+
+def load_private_state() -> dict:
+    with open(state_path(), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def delete_private_state() -> None:
+    state_path().unlink(missing_ok=True)
+
+
+def wrong_public_video_ids(rows: list, public: dict[str, dict]) -> list[tuple[str, str]]:
+    """公開の札の video_id が DB と違う文書。video_id 以外のキーは見ない（足す前と後の比べで見る）。"""
+    return [(v, mask(d)) for _j, v, d in rows if public[d].get("video_id") != v]
+
+
+def changed_fingerprint_keys(before: dict, after: dict) -> list[str]:
+    """足す前と後で変わった項目（公開の札は video_id 以外のキーを比べる）。"""
+    keys = ("name", "app", "public_other", "body", "mode", "images", "image_count")
+    return [k for k in keys if after.get(k) != before.get(k)]
+
+
 def test_e2e_001_1_02_before():
     # 比べる3本：仕上げまで済んだ（完了した）文書のうち、まだ公開の札が無いもの（古い順に3本）
     rows = worker_db_rows("SELECT document_id FROM jobs WHERE status = 'completed' AND layout_failed = 0 "
@@ -84,12 +123,19 @@ def test_e2e_001_1_02_before():
     for d in n8n:
         assert gws_public_properties(d) == {}, "n8n 時代の文書に、書く前から公開の札があります"
 
-    save_state("e2e_001_1_02", {"compare": {d: prints[d] for d in compare}, "n8n": n8n})
+    save_private_state({"compare": {d: prints[d] for d in compare}, "n8n": n8n})
     print(f"\n[E2E-001-1-02 before] 比べる3本: {[mask(d) for d in compare]}、n8n 時代の3本: {[mask(d) for d in n8n]}")
 
 
 def test_e2e_001_1_02_after():
-    state = load_state("e2e_001_1_02")
+    state = load_private_state()
+    try:
+        _check_after(state)
+    finally:
+        delete_private_state()  # 比べ終わったら、文書 ID と指紋を残さない
+
+
+def _check_after(state: dict) -> None:
     rows = worker_db_rows("SELECT job_id, video_id, document_id FROM jobs "
                           "WHERE document_id IS NOT NULL AND document_id != '' ORDER BY seq")
     assert rows
@@ -103,8 +149,8 @@ def test_e2e_001_1_02_after():
         if document_id not in found_by_video[video_id]:
             missing.append((video_id, mask(document_id)))
     assert missing == [], f"札で見つからない文書: {missing}"
-    wrong = [(v, mask(d)) for _j, v, d in rows if gws_public_properties(d) != {"video_id": v}]
-    assert wrong == [], f"公開の札が DB と違う文書: {wrong}"
+    wrong = wrong_public_video_ids(rows, {d: gws_public_properties(d) for _j, _v, d in rows})
+    assert wrong == [], f"公開の札の video_id が DB と違う文書: {wrong}"
 
     # 比べる3本：名前・見えない札・ほかの公開の札・本文・ページ設定・画像が足す前と同じ
     before = state["compare"]
@@ -112,8 +158,7 @@ def test_e2e_001_1_02_after():
     for d, b in before.items():
         a = after[d]
         assert a["public_video_id"] is not None
-        for key in ("name", "app", "public_other", "body", "mode", "images", "image_count"):
-            assert a[key] == b[key], f"{mask(d)} の {key} が変わりました"
+        assert changed_fingerprint_keys(b, a) == [], f"{mask(d)} の {changed_fingerprint_keys(b, a)} が変わりました"
         assert a["mode"] == {"documentMode": "PAGELESS"} and a["image_count"] == 1
 
     # n8n 時代の3本には何も書かれていない

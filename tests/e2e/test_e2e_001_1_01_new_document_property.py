@@ -6,7 +6,7 @@
     -- env E2E_001_1_VIDEO_ID=<動画ID> .venv/bin/python -m pytest -m e2e tests/e2e/test_e2e_001_1_01_new_document_property.py -s
 見えない札（appProperties）は worker のアプリからしか見えないので、worker のコンテナの中から worker と同じ鍵で読む
 （秘密はコンテナの外へ出さない）。公開の札の検索は、Mac のユーザーの gws（別の OAuth クライアント）で行う。
-作った文書は、あとの E2E-02 でも使うので消さない（job_id は E2E_STATE_FILE に残す）。
+作った文書は消さない（E2E-02 の全件の確かめに入る）。
 """
 
 import json
@@ -18,7 +18,7 @@ import time
 import pytest
 
 from tests.e2e._worker_helpers import (_GOOGLE_PRELUDE, PROD_COMPOSE, exec_python, intake_key, post_jobs,
-                                       save_state, wait_until_done, worker_db_rows)
+                                       wait_until_done, worker_db_rows)
 
 pytestmark = pytest.mark.e2e
 
@@ -65,7 +65,6 @@ def test_e2e_001_1_01_new_document_has_public_video_id():
     response = post_jobs({"url": f"https://www.youtube.com/watch?v={video_id}"}, intake_key())
     assert response.status_code == 202, response.text
     job_id = response.json()["jobs"][0]["job_id"]
-    save_state("e2e_001_1_01_job_id", job_id)
 
     job = wait_until_done([job_id], timeout_seconds=1800)[job_id]
     assert job["status"] == "completed", job
