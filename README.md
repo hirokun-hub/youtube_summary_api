@@ -454,7 +454,7 @@ worker が作るドキュメントには、どのアプリ（ユーザーの `gw
    ```text
    '1YLBhK4IjfjxiNkC1lTuwufOV5xN7PjQt' in parents and mimeType = 'application/vnd.google-apps.document' and trashed = false
    ```
-4. **最後のページまでたどる**：`fields=nextPageToken,incompleteSearch,files(id,name,createdTime)` を付け、`nextPageToken` が無くなるまでたどってから判断する。途中で検索に失敗した、またはどれかのページで `incompleteSearch` が `true` なら、「確認できなかった」と伝えて止まる（「無い」「一番新しい」を決めない）。`gws` の `--page-all` は既定で10ページまでなので、`--page-limit` を十分大きくし、最後のページに `nextPageToken` が無いことも確かめる
+4. **最後のページまでたどる**：`fields=nextPageToken,incompleteSearch,files(id,name,createdTime)` を付け、`nextPageToken` が無くなるまでたどってから判断する。途中で検索に失敗した、またはどれかのページで `incompleteSearch` が `true` なら、「確認できなかった」と伝えて止まる（「無い」「一番新しい」を決めない）。`gws` の `--page-all` は既定で10ページまでなので、`--page-limit` を十分大きくし、最後のページに `nextPageToken` が無いことも確かめる。ページをまたいで同じ文書が重複して返ることがあるので、文書 ID で重複を除いてから数える（2026-11-30 実測：全文検索で24本当たる動画を5件ずつたどると29件返った）
 5. **札で探す**：1件以上なら、失敗の文書を除いたもののうち `createdTime` が一番新しい1本を使う
    ```bash
    ID=dQw4w9WgXcQ   # 2 で形を確かめた値だけを入れる
