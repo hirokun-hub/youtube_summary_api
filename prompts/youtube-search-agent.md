@@ -1,5 +1,7 @@
 # YouTube Search Agent — システムプロンプト
 
+> **2026-11-30 スキルへ移した。** いまは `skills/youtube-research/`（Claude Code・Codex のグローバルのスキル `youtube-research`）を使う。字幕を `/api/v1/summary` で直接取る部分は、文書化ワーカーの「1分に1本」とぶつかるため、スキルではワーカーへ送る形に置き換えた。この文書は経緯の記録として残す。
+
 LLM（Claude / GPT / Gemini）に YouTube Summary API を経由して動画を検索・字幕取得・回答合成させるためのシステムプロンプト。
 
 ## 使い方
