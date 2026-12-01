@@ -8,6 +8,7 @@ import html
 import json
 import logging
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable
@@ -22,6 +23,7 @@ from starlette.responses import Response
 
 from docs_worker.job_store import Job, JobStore
 from docs_worker.models import reason_label
+from docs_worker.settings import validate_status_page_origin
 from docs_worker.youtube_url import extract_video_id
 
 logger = logging.getLogger(__name__)
@@ -203,12 +205,26 @@ class _StatusEventStream(Response):
     （設計書001-2 §6-2「枠の戻し方」）。相手が切れたかは、送る側の失敗ではなく、確かめの間隔ごとに自分で確かめる
     （uvicorn は切断のあとの send を黙って捨てるため）。"""
 
-    def __init__(self, slots: _StatusSlots, read_mark: Callable[[], str]):
+    def __init__(self, slots: _StatusSlots, read_mark: Callable[[], str], shutting_down: threading.Event):
         super().__init__()
         self._slots = slots
         self._read_mark = read_mark  # 目印を読む（別スレッドで動かす同期の関数）
+        self._shutting_down = shutting_down  # worker が止まり始めたら立つ（main.py のシグナルの受け取りが立てる）
+
+    async def _wait_next_poll(self) -> bool:
+        """次の確かめまで待つ。止まり始めたら、待たずに False を返す（短く区切って見る）。"""
+        deadline = time.monotonic() + STATUS_EVENT_POLL_SECONDS
+        while not self._shutting_down.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            await anyio.sleep(min(remaining, 0.2))
+        return False
 
     async def __call__(self, scope, receive, send) -> None:
+        if self._shutting_down.is_set():
+            await _error(503, "worker が止まるところです。あとでつなぎ直してください")(scope, receive, send)
+            return
         if not self._slots.acquire():
             await _error(503, f"知らせの接続が上限（{self._slots.limit}本）です。あとでつなぎ直してください")(
                 scope, receive, send)
@@ -236,8 +252,9 @@ class _StatusEventStream(Response):
         await send({"type": "http.response.body", "body": _mark_event(mark), "more_body": True})
         last_mark, last_sent = mark, time.monotonic()
         while True:
-            await anyio.sleep(STATUS_EVENT_POLL_SECONDS)
-            if await request.is_disconnected():
+            # 止まり始めたら、自分で終わる（接続が開いたままだと、uvicorn は止まる時間を使い切るまで待ち、
+            # 同じ猶予の中で処理中の受付まで打ち切ってしまう）
+            if not await self._wait_next_poll() or await request.is_disconnected():
                 break
             try:
                 mark = await run_in_threadpool(self._read_mark)
@@ -259,9 +276,11 @@ def create_app(store: JobStore, intake_api_key: str, jpy_per_usd: float,
     lifespan は、アプリの終了処理（worker を止めるときに処理ループを止める。main.py）を渡すために使う。"""
     clock = clock or (lambda: datetime.now(timezone.utc))
     expected_key = intake_api_key.encode("utf-8")
+    status_page_origin = validate_status_page_origin(status_page_origin)  # CSP に書くので、形が正しい値だけ通す
     live = bool(status_page_origin)
     app = FastAPI(title="YouTube Docs Worker", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.status_event_slots = _StatusSlots(MAX_STATUS_STREAMS)
+    app.state.shutting_down = threading.Event()
     app.add_middleware(_SecurityHeadersMiddleware,
                        headers={**SECURITY_HEADERS, "Content-Security-Policy": build_csp(status_page_origin)})
 
@@ -330,7 +349,8 @@ def create_app(store: JobStore, intake_api_key: str, jpy_per_usd: float,
 
         @app.get(STATUS_EVENTS_PATH)
         async def status_events():
-            return _StatusEventStream(app.state.status_event_slots, lambda: store.change_mark(clock()))
+            return _StatusEventStream(app.state.status_event_slots, lambda: store.change_mark(clock()),
+                                      app.state.shutting_down)
 
     return app
 

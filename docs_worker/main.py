@@ -40,10 +40,23 @@ def build_publisher(settings: WorkerSettings) -> GoogleDocsPublisher:
     )
 
 
-# 開いている知らせ（状態ページの自動更新の接続）を、worker を止めるときに打ち切るまでの秒数。
-# 知らせが開いたままだと uvicorn は止まらず、Compose の停止の猶予（既定10秒）を超えて強制終了になる（設計書001-2 §6-2「止め方」）
-GRACEFUL_SHUTDOWN_SECONDS = 3
-PACER_JOIN_SECONDS = 5
+# 止めるときの時間の割り当て（Compose の停止の猶予は既定10秒。受付の待ち＋処理ループの待ちが、その中に収まるようにする）。
+# 開いている知らせは、止まり始めたら自分で閉じる（web.py）ので、uvicorn の打ち切りの時間は、
+# 処理中の受付（SQLite の書き込みの待ちなど）を終わらせる猶予として使える。打ち切りは、それでも終わらないものへの最後の手段
+GRACEFUL_SHUTDOWN_SECONDS = 5
+PACER_JOIN_SECONDS = 3
+
+
+class _WorkerServer(uvicorn.Server):
+    """シグナルを受けたら、uvicorn が止め始める前に、開いている知らせへ「終わる」合図を出す（web.py の shutting_down）。"""
+
+    def __init__(self, config: uvicorn.Config, shutting_down: threading.Event):
+        super().__init__(config)
+        self._shutting_down = shutting_down
+
+    def handle_exit(self, sig, frame):
+        self._shutting_down.set()
+        super().handle_exit(sig, frame)
 
 
 def worker_lifespan(runner):
@@ -60,7 +73,12 @@ def worker_lifespan(runner):
         pacer = getattr(app.state, "pacer", None)
         if pacer is not None and pacer.is_alive():
             await anyio.to_thread.run_sync(lambda: pacer.join(timeout=PACER_JOIN_SECONDS))
-        logger.info("処理ループを止めました")
+        if pacer is not None and pacer.is_alive():
+            # 要約などの応答を待っている最中。待ち切れずに終わるので、その1本は次の起動で待ちの先頭へ戻る
+            # （要約を呼び直す分の費用がかかることがある。反映は、処理中が「なし」のときに行う）
+            logger.warning("処理ループは処理の途中で止まりきっていません（%d 秒待ちました）。このまま終了します", PACER_JOIN_SECONDS)
+        else:
+            logger.info("処理ループを止めました")
 
     return lifespan
 
@@ -101,8 +119,9 @@ def main() -> int:
     host = os.getenv("WORKER_HOST", "0.0.0.0")
     port = int(os.getenv("WORKER_PORT", "8080"))
     # 処理ループの停止と待ちは、アプリの終了処理（worker_lifespan）で行う。ここの finally には置かない
-    uvicorn.run(app, host=host, port=port, log_level="info", access_log=False, server_header=False,
-                timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS)
+    config = uvicorn.Config(app, host=host, port=port, log_level="info", access_log=False, server_header=False,
+                            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS)
+    _WorkerServer(config, app.state.shutting_down).run()
     return 0
 
 

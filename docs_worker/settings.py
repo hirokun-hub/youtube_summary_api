@@ -4,6 +4,7 @@
 秘密の値は repr・ログ・例外文に出さない。
 """
 
+import ipaddress
 import os
 import re
 from dataclasses import dataclass, field
@@ -32,8 +33,9 @@ DEFAULT_PAUSE_PROBE_INTERVAL_SECONDS = 1800.0
 DEFAULT_PACER_INTERVAL_SECONDS = 60.0
 MIN_INTAKE_KEY_LENGTH = 32
 # 状態ページの自動更新（設計書001-2 §6-2）。CSP にそのまま書くので、http(s)://ホスト(:ポート) の形だけを受け付ける
-# （パス・クエリ・空白・* ・' ・; などの余計な指示を混ぜさせない）
-_STATUS_PAGE_ORIGIN_RE = re.compile(r"https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?")
+# （パス・クエリ・空白・* ・' ・; などの余計な指示を混ぜさせない）。ホストとポートも、ブラウザが使える値だけにする
+_STATUS_PAGE_ORIGIN_RE = re.compile(r"https?://(?P<host>[A-Za-z0-9.-]+)(?::(?P<port>[0-9]{1,5}))?")
+_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 class SettingsError(RuntimeError):
@@ -101,15 +103,34 @@ def _float_env(env: dict, name: str, default: float) -> float:
     return value
 
 
-def _status_page_origin(env: dict) -> str:
-    value = env.get("STATUS_PAGE_ORIGIN") or ""
+def _valid_origin_host(host: str) -> bool:
+    """IPv4 の4つ組、またはドメイン名（空の部分・先頭や末尾のハイフン・長すぎる部分や全体は不可）。
+    最後の部分が数字だけのものは IPv4 として読まれるので、IPv4 として正しいものだけを認める（256.256.256.256 や 1.2.3 は不可）。"""
+    labels = host.split(".")
+    if len(host) > 253 or not all(_HOST_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    if labels[-1].isdigit():
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return False
+    return True
+
+
+def validate_status_page_origin(value: str) -> str:
+    """STATUS_PAGE_ORIGIN の形を確かめる。空は「自動更新なし」。正しくなければ SettingsError。"""
     if not value:
         return ""
     match = _STATUS_PAGE_ORIGIN_RE.fullmatch(value)
-    port = value.rsplit(":", 1)[-1] if match and re.search(r":[0-9]+$", value) else ""
-    if not match or (port and int(port) > 65535):
+    port = match.group("port") if match else None
+    if (not match or not _valid_origin_host(match.group("host"))
+            or (port is not None and not 1 <= int(port) <= 65535)):
         raise SettingsError("STATUS_PAGE_ORIGIN の形が正しくありません（http(s)://ホスト(:ポート) だけを書いてください）")
     return value
+
+
+def _status_page_origin(env: dict) -> str:
+    return validate_status_page_origin(env.get("STATUS_PAGE_ORIGIN") or "")
 
 
 def load_settings(env: dict | None = None, secrets_dir: str | Path | None = None) -> WorkerSettings:

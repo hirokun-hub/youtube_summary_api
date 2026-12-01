@@ -6,9 +6,19 @@ step 3 以降（ページの表示・埋める script・e2e）は別のテスト
 import asyncio
 import base64
 import hashlib
+import json
+import logging
+import os
 import re
+import signal
+import socket
 import sqlite3
+import subprocess
+import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -350,6 +360,22 @@ def test_settings_accepts_status_page_origin(tmp_path, value):
     assert s.status_page_origin == value
 
 
+def test_create_app_rejects_a_malformed_origin_too(store):
+    with pytest.raises(SettingsError):
+        create_app(store, KEY, 155.0, status_page_origin="http://256.256.256.256:8460")
+
+
+def test_main_exits_2_and_does_not_listen_for_an_invalid_origin(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("WORKER_SECRETS_PATH", str(_secrets(tmp_path)))
+    monkeypatch.setenv("WORKER_DB_PATH", str(tmp_path / "w.db"))
+    monkeypatch.setenv("STATUS_PAGE_ORIGIN", "http://256.256.256.256:8460")
+    started = []
+    monkeypatch.setattr(worker_main._WorkerServer, "run", lambda self: started.append(True))
+    assert worker_main.main() == 2
+    assert not started
+    assert "STATUS_PAGE_ORIGIN" in caplog.text
+
+
 @pytest.mark.parametrize("value", ["", None])
 def test_settings_status_page_origin_empty_means_off(tmp_path, value):
     env = {} if value is None else {"STATUS_PAGE_ORIGIN": value}
@@ -362,6 +388,11 @@ def test_settings_status_page_origin_empty_means_off(tmp_path, value):
     "https://example.ts.net 'unsafe-inline'", "ftp://example.ts.net", "example.ts.net:8445", "https://",
     "https://example.ts.net:", "https://example.ts.net:99999999", "https://exa mple.ts.net", "https://example.ts.net\n",
     "https://user@example.ts.net", "javascript:alert(1)",
+    # レビュー（Middle 3）：形は合っていても、ホストやポートとして使えない値
+    "http://256.256.256.256:8460", "http://1.2.3:80", "http://1.2.3.4.5:80", "http://999.1.1.1",
+    "https://a..b:80", "https://.example.ts.net", "https://example.ts.net.:80", "https://-a.example:80",
+    "https://a-.example:80", "http://host:0", "http://host:65536", "http://" + "a" * 64 + ".example:80",
+    "http://" + ".".join(["abcdefghi"] * 30),
 ])
 def test_settings_rejects_malformed_status_page_origin(tmp_path, value):
     with pytest.raises(SettingsError) as error:
@@ -701,6 +732,26 @@ def test_events_slot_returns_when_the_server_cancels_the_stream(store, fast_stre
     assert app.state.status_event_slots.active == 0
 
 
+def test_events_close_by_themselves_when_the_worker_starts_shutting_down(store, fast_stream):
+    """止めるとき、知らせは自分で閉じる（uvicorn の打ち切りの時間を、処理中の受付から奪わない）。"""
+    app = _app(store)
+
+    async def scenario():
+        stream = Stream(app).open()
+        await stream.start()
+        await stream.event()
+        app.state.shutting_down.set()
+        last = await stream.event(timeout=2.0)
+        assert last == b""  # 終わりの合図（これで uvicorn は接続を閉じられる）
+        await asyncio.wait_for(stream.task, 2.0)
+        refused = Stream(app).open()  # 止め始めたあとに来た接続は、枠を取らずに断る
+        assert (await refused.start())[0] == 503
+        await asyncio.wait_for(refused.task, 2.0)
+
+    asyncio.run(scenario())
+    assert app.state.status_event_slots.active == 0
+
+
 def test_events_503_when_the_first_mark_cannot_be_read_and_no_slot_is_kept(store, monkeypatch, fast_stream):
     app = _app(store)
 
@@ -789,13 +840,132 @@ def test_main_build_wires_the_shutdown_lifespan_and_origin(tmp_path):
     assert stopped == [True]
 
 
-def test_main_runs_uvicorn_with_a_short_graceful_shutdown(tmp_path, monkeypatch):
+def test_main_runs_uvicorn_with_a_graceful_shutdown_that_fits_in_the_stop_grace(tmp_path, monkeypatch):
     monkeypatch.setenv("WORKER_SECRETS_PATH", str(_secrets(tmp_path)))
     monkeypatch.setenv("WORKER_DB_PATH", str(tmp_path / "w.db"))
     seen = {}
-    fake_app = SimpleNamespace(state=SimpleNamespace(pacer=threading.Thread(target=lambda: None)))
+    fake_app = SimpleNamespace(state=SimpleNamespace(pacer=threading.Thread(target=lambda: None),
+                                                     shutting_down=threading.Event()))
     monkeypatch.setattr(worker_main, "build", lambda settings: (None, SimpleNamespace(run_forever=lambda: None), fake_app))
-    monkeypatch.setattr(worker_main.uvicorn, "run", lambda app, **kwargs: seen.update(kwargs, app=app))
+    monkeypatch.setattr(worker_main._WorkerServer, "run", lambda self: seen.update(config=self.config, server=self))
     assert worker_main.main() == 0
-    assert seen["timeout_graceful_shutdown"] == 3
-    assert seen["app"] is fake_app
+    assert seen["config"].timeout_graceful_shutdown == worker_main.GRACEFUL_SHUTDOWN_SECONDS
+    assert seen["config"].app is fake_app
+    # Compose の停止の猶予（既定10秒）に、受付の待ち＋処理ループの待ちが収まる
+    assert worker_main.GRACEFUL_SHUTDOWN_SECONDS + worker_main.PACER_JOIN_SECONDS < 10
+
+
+def test_server_signal_marks_shutdown_before_uvicorn_starts_closing(tmp_path):
+    """SIGTERM を受けたら、uvicorn が止め始める前に、開いている知らせへ「終わる」合図を出す。"""
+    import uvicorn
+    flag = threading.Event()
+    server = worker_main._WorkerServer(uvicorn.Config(lambda *a: None), flag)
+    server.handle_exit(signal.SIGTERM, None)
+    assert flag.is_set() and server.should_exit
+
+
+def test_shutdown_lifespan_warns_instead_of_claiming_stopped_when_the_loop_is_still_busy(store, monkeypatch, caplog):
+    """レビュー（Middle 2）：待っても処理ループが終わらないときは、止めたと記録しない（処理の途中で打ち切られる）。"""
+    monkeypatch.setattr(worker_main, "PACER_JOIN_SECONDS", 0.2)
+    runner = _FakeRunner()
+    release = threading.Event()
+    app = create_app(store, KEY, 155.0, lifespan=worker_main.worker_lifespan(runner))
+    app.state.pacer = threading.Thread(target=release.wait, args=(5,), daemon=True)  # 外部 API の応答待ちの代わり
+    app.state.pacer.start()
+    with caplog.at_level(logging.INFO, logger="docs_worker"):
+        with TestClient(app):
+            pass
+    release.set()
+    assert runner.stopped.is_set()
+    assert "処理ループを止めました" not in caplog.text
+    assert any(r.levelno == logging.WARNING and "処理の途中" in r.getMessage() for r in caplog.records)
+
+
+def test_shutdown_lifespan_logs_stopped_when_the_loop_finished(store, caplog):
+    runner = _FakeRunner()
+    app = create_app(store, KEY, 155.0, lifespan=worker_main.worker_lifespan(runner))
+    app.state.pacer = threading.Thread(target=lambda: runner.stopped.wait(5), daemon=True)
+    app.state.pacer.start()
+    with caplog.at_level(logging.INFO, logger="docs_worker"):
+        with TestClient(app):
+            pass
+    assert "処理ループを止めました" in caplog.text
+
+
+# --- 止めるときに、受付と知らせがどうなるか（本物のプロセスと uvicorn で確かめる） ---
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _start_worker(tmp_path, port, pacer_interval="3600"):
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    for name in SECRET_NAMES:
+        (secrets / name).write_text("7" * 40, encoding="utf-8")
+    env = dict(os.environ, WORKER_SECRETS_PATH=str(secrets), WORKER_DB_PATH=str(tmp_path / "w.db"),
+               WORKER_HOST="127.0.0.1", WORKER_PORT=str(port), STATUS_PAGE_ORIGIN=f"http://127.0.0.1:{port}",
+               PACER_INTERVAL_SECONDS=pacer_interval)
+    proc = subprocess.Popen([sys.executable, "-m", "docs_worker.main"], env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1)
+            return proc
+        except Exception:
+            time.sleep(0.1)
+    proc.kill()
+    raise AssertionError("worker が起動しませんでした")
+
+
+def test_sigterm_lets_an_intake_waiting_on_a_write_lock_finish_and_closes_streams_quickly(tmp_path):
+    """レビュー（Middle 1）：知らせを開いたまま受付が書き込みロックで待っているときに SIGTERM を送り、
+    約4秒後にロックを解放しても、受付は 202 で保存され、10秒以内に終わる。知らせは受付を待たせずに、すぐ閉じる。"""
+    port = _free_port()
+    proc = _start_worker(tmp_path, port)
+    db = str(tmp_path / "w.db")
+    stream = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/status/events", timeout=10)
+    assert stream.readline().startswith(b"event: mark")
+    lock = sqlite3.connect(db, isolation_level=None)
+    lock.execute("BEGIN IMMEDIATE")
+    result = {}
+
+    def intake():
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/v1/jobs", data=json.dumps({"url": V1}).encode(),
+            headers={"X-API-KEY": "7" * 40, "Content-Type": "application/json"})
+        try:
+            result["code"] = urllib.request.urlopen(request, timeout=20).status
+        except urllib.error.HTTPError as error:
+            result["code"] = error.code
+
+    thread = threading.Thread(target=intake)
+    thread.start()
+    time.sleep(0.5)
+    started = time.monotonic()
+    proc.send_signal(signal.SIGTERM)
+    closed_at = None
+    try:
+        while True:  # 知らせは、受付の待ちを待たずに、すぐ終わる
+            if stream.readline() == b"":
+                closed_at = time.monotonic() - started
+                break
+    except Exception:
+        closed_at = time.monotonic() - started
+    time.sleep(max(0.0, 4.0 - (time.monotonic() - started)))
+    lock.execute("COMMIT")
+    lock.close()
+    thread.join(15)
+    try:
+        proc.wait(15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        pytest.fail("10秒以内に終わりませんでした")
+    elapsed = time.monotonic() - started
+    assert closed_at is not None and closed_at < 2.5, closed_at
+    assert result.get("code") == 202, result
+    assert sqlite3.connect(db).execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
+    assert elapsed < 10, elapsed
+    assert proc.returncode in (-signal.SIGTERM, 0, 2)
