@@ -89,8 +89,20 @@ def test_e2e_02_stage_progress_moves():
         card_width = browser.js('Math.round(document.querySelector(".progress").getBoundingClientRect().width)')
         assert max(widths) - min(widths) <= 1 and sum(widths) + 16 == pytest.approx(card_width, abs=2), (widths, card_width)
 
+        # 画面が届くのに3秒かかっても、同じ段階の秒と「始めてから」の秒は巻き戻らない（実装レビュー youtube:8 の指摘3）
+        browser.js('(window.__rewind = [], window.__last = [0, 0], setInterval(() => {'
+                   ' const read = s => { const e = document.querySelector(s); return e ? parseInt(e.textContent, 10) : null; };'
+                   ' [read(".seg.now .elapsed"), read(".progress .total .elapsed")].forEach((v, i) => {'
+                   ' if (v === null) return; if (v < window.__last[i]) window.__rewind.push([i, window.__last[i], v]);'
+                   ' window.__last[i] = v; }); }, 30), true)')
+        server.faults.delay_next = 3.0
+        server.accept()
+        browser.wait_for('document.querySelector(".strip .val").textContent === "1本"', 8, "遅れて届いた画面に入れ替わる")
+        time.sleep(1.5)
+        assert browser.js("window.__rewind") == [], "同じ段階の秒が巻き戻りました"
+        assert browser.js("window.__last[0]") >= after[0]
+
         # 字幕の保存のあと：題名とチャンネル名、字幕は済み（緑）
-        time.sleep(2)
         server.save_caption(job_id, "進み具合を見る動画", "見本のチャンネル")
         _segments_are(browser, [("done", "✓字幕"), ("now", r"要約中 \d+秒"), ("todo", "文書")])
         card = browser.js(CARD)
@@ -104,6 +116,8 @@ def test_e2e_02_stage_progress_moves():
         _segments_are(browser, [("done", "✓字幕"), ("done", "✓要約"), ("now", r"文書中 \d+秒")])
         server.finish(job_id)
         browser.wait_for('document.querySelector("h2 + .empty") !== null', 5, "処理中が「なし」")
+        server.finish(server.claim())  # 巻き戻りの確かめで受け付けた1本を片付ける（字幕・要約なしで完了にする近道）
+        browser.wait_for('document.querySelector(".strip .val").textContent === "0本"', 5, "待ちが0本")
 
         # 字幕が2回失敗して失敗文書を作っている1本：段階は「文書」。字幕は失敗（赤）、要約は省略（点線）。題名は出る
         server.accept()

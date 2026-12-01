@@ -30,7 +30,7 @@ def _pick_day(browser: Browser, date: str) -> None:
 
 
 def test_e2e_01_first_page_refreshes_by_itself():
-    start = datetime(2026, 11, 29, 12, 0, 0, tzinfo=JST)
+    start = datetime(2026, 11, 28, 12, 0, 0, tzinfo=JST)
     measured = {}
     with StatusPageServer(start_at=start) as server, Browser() as browser:
         for i in range(8):
@@ -38,6 +38,13 @@ def test_e2e_01_first_page_refreshes_by_itself():
         browser.open(f"{server.origin}/")
         browser.wait_for(BADGE_ON, 10, "題名の横が「自動更新」")
         assert "変化があればすぐ画面が変わります。" in browser.js(MAIN_TEXT)
+
+        # 日を一度も選んでいないときは、日付が変わったら新しい今日に従う
+        assert browser.js(PICKED) == "2026-11-28" and browser.js(RADIO_COUNT) == 28
+        server.set_time(datetime(2026, 11, 29, 0, 0, 3, tzinfo=JST))
+        browser.wait_for(f"{RADIO_COUNT} === 29", CHANGE_WITHIN_SECONDS, "日付の変わり目（選んでいないとき）")
+        assert browser.js(PICKED) == "2026-11-29"
+        server.set_time(datetime(2026, 11, 29, 12, 0, 0, tzinfo=JST))
 
         # 下へスクロールし、今日以外の日を選び、ページに印を付ける（ページそのものが読み直されたら消える印）
         _pick_day(browser, "2026-11-27")
@@ -99,6 +106,12 @@ def test_e2e_01_first_page_refreshes_by_itself():
         server.accept()
         browser.wait_for(f'{waiting} === "1本"', CHANGE_WITHIN_SECONDS, "受付（12月）")
         assert browser.js(PICKED) == "2026-12-02"  # 同じ月の中で選んだ日は、入れ替えのあとも選ばれたまま
+        # ほかの日を選んでから今日（12/3）を選び直したときも、自分で選んだ日として扱う。日付が変わっても 12/3 のまま
+        _pick_day(browser, "2026-12-03")
+        server.set_time(datetime(2026, 12, 4, 0, 0, 3, tzinfo=JST))
+        browser.wait_for(f"{RADIO_COUNT} === 4", CHANGE_WITHIN_SECONDS, "日付の変わり目（今日を選び直したあと）")
+        assert browser.js(PICKED) == "2026-12-03"
+        assert browser.js('document.querySelector(\'input[name="cost-day"][checked]\').dataset.date') == "2026-12-04"
         assert browser.js("window.__e2eKeep") == 1 and browser.js(SCROLL_Y) == 300
 
         # 2ページ目より後は、自動では読み直されない（完了を21件にして /?page=2 を開く）

@@ -106,6 +106,19 @@ def test_e2e_03_reconnects_without_breaking_the_screen():
         measured["枠が空いてから自分で戻るまで"] = browser.wait_for(BADGE_ON, 30, "枠が空いたら自分で戻る")
         browser.js("(window.__e2eKeep = 1)")
 
+        # --- 最初の知らせが届くまでは「自動更新」と出さない（実装レビュー youtube:8 の指摘2） ---
+        browser.goto("about:blank")
+        _wait(lambda: server.slots_active == 0, 5, "ブラウザの知らせの枠が戻る")
+        server.faults.hold_events = True  # 知らせの入口が返事を始めない（つながりかけのまま）
+        browser.goto(f"{server.origin}/")
+        time.sleep(1.5)
+        assert browser.js('document.getElementById("live").className') == "live wait"
+        assert browser.js('getComputedStyle(document.getElementById("live")).visibility') == "hidden"
+        browser.wait_for(BADGE_OFF, 6, "5秒たっても届かなければ「再接続中」")
+        server.faults.hold_events = False
+        browser.wait_for(BADGE_ON, 5, "知らせが届いたら「自動更新」")
+        browser.js("(window.__e2eKeep = 1)")
+
         # --- 知らせが届いた直後の、画面の読み込みだけが失敗する（502 を1回）：前の表示のまま「再接続中」→ 次の読み直しで戻る ---
         server.faults.fail_next = 1
         page_before = server.faults.page_requests
@@ -117,6 +130,22 @@ def test_e2e_03_reconnects_without_breaking_the_screen():
         measured["502 のあと、次の読み直しで戻るまで"] = browser.wait_for(
             f'{BADGE_ON} && {has_text("502 のあとに出る動画")}', 10, "次の読み直しで最新になり「自動更新」")
         assert server.faults.page_requests == page_before + 2 and browser.js("window.__e2eKeep") == 1
+
+        # --- 読み直しの途中で次の知らせが届く：届いた中でいちばん新しい画面に追いつくまで「自動更新」に戻さない（同じ指摘） ---
+        browser.js('(window.__greenWhileStale = false, setInterval(() => { const t = document.querySelector("main").innerText;'
+                   ' if (t.includes("復旧の途中の1本目") && !t.includes("復旧の途中の2本目") &&'
+                   ' document.getElementById("live").className === "live on") window.__greenWhileStale = true; }, 20), true)')
+        server.faults.fail_next = 1
+        page_before = server.faults.page_requests
+        server.complete_new("復旧の途中の1本目")
+        browser.wait_for(BADGE_OFF, 6, "画面の読み込みが失敗したら「再接続中」")
+        server.faults.delay_next = 3.0  # 次の読み直しは、画面を作ってから3秒遅れて届く
+        _wait(lambda: server.faults.page_requests == page_before + 2, 8, "読み直しが始まる")
+        server.complete_new("復旧の途中の2本目")  # 読み直しの途中で、次の知らせが届く
+        browser.wait_for(has_text("復旧の途中の1本目"), 6, "遅れて届いた（1本目までの）画面が出る")
+        browser.wait_for(f'{BADGE_ON} && {has_text("復旧の途中の2本目")}', 8, "2本目まで追いついてから「自動更新」")
+        assert browser.js("window.__greenWhileStale") is False, "古い画面のまま「自動更新」に戻りました"
+        assert server.faults.page_requests == page_before + 3
 
         # --- 画面の読み込みの本文が途中で止まる：10秒（＋1秒）で打ち切って「再接続中」。生存確認が届いても戻らない ---
         server.faults.stall = True

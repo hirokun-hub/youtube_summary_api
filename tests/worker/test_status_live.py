@@ -1011,7 +1011,9 @@ def test_first_page_has_noscript_refresh_and_no_plain_meta_refresh(store):
     assert '<noscript><meta http-equiv="refresh" content="60;url=/"></noscript>' in html
     assert html.count('http-equiv="refresh"') == 1  # script が動くときは、ページごとの読み直しをしない
     assert "変化があればすぐ画面が変わります。" in html and "60秒ごとに自動で読み直します" not in html
-    assert '<span id="live" class="live on"><i></i><span id="live-text">自動更新</span></span>' in html
+    # 札は、最初の知らせが届くまで見せない（場所だけ取る）。出すのは script
+    assert '<span id="live" class="live wait"><i></i><span id="live-text">自動更新</span></span>' in html
+    assert ".live.wait{visibility:hidden}" in html
     assert "● 動作中" in html
 
 

@@ -59,7 +59,9 @@ const fallback = () => { if (fellBack) return; fellBack = true; setTimeout(() =>
 const guard = fn => (...args) => { try { return fn(...args); } catch (e) { fallback(); } };
 try {
   const main = () => document.querySelector("main");
-  // ブラウザの時計がずれていても正しく数えるため、サーバーの時刻との差を引く
+  // ブラウザの時計がずれていても正しく数えるため、サーバーの時刻との差を引く。
+  // 差には画面が届くまでの時間が混ざるので、画面を入れ替えるたびに測り直し、いちばん小さい値を使い続ける
+  // （届くのが遅かった画面で合わせ直すと、同じ段階の秒が巻き戻るため。小さい値ほど本当の差に近い）
   const skewOf = el => Date.now() - Number(el.dataset.now || Date.now());
   let skew = skewOf(main());
   const fmt = s => {
@@ -78,22 +80,35 @@ try {
   if (!window.EventSource || !window.fetch || !window.DOMParser || !window.AbortController) { fallback(); return; }
 
   const pageMark = () => main().dataset.mark || "";
-  let es = null, sseOk = false, synced = true, lastMark = "", sseWait = 5, sseTimer = 0, watchdog = 0;
+  let es = null, sseOk = false, synced = false, decided = false, lastMark = "", sseWait = 5, sseTimer = 0, watchdog = 0;
   let loading = false, again = false, pageWait = 5, pageTimer = 0;
-  // 「自動更新」と出すのは、知らせが届いていて、画面が知らせの目印に追いついているときだけ
+  // 「自動更新」と出すのは、知らせが届いていて、画面が届いた中でいちばん新しい目印に追いついているときだけ。
+  // 開いた直後、最初の知らせが届く（か、つながらないと分かる）までは、札を出さない（場所だけ取っておく）
   const show = () => {
     const on = sseOk && synced, badge = document.getElementById("live"), text = document.getElementById("live-text");
-    if (badge) badge.className = "live " + (on ? "on" : "off");
-    if (text) text.textContent = on ? "自動更新" : "再接続中";
+    if (badge) badge.className = "live " + (!decided ? "wait" : on ? "on" : "off");
+    if (text) text.textContent = on || !decided ? "自動更新" : "再接続中";
   };
+  setTimeout(guard(() => { if (!decided) { decided = true; show(); } }), 5000);  // 5秒たっても届かなければ「再接続中」
 
-  // 新しい <main> に置き換える。スクロールの位置と、自分で選んでいた日を戻す（今日のままなら、新しい画面の今日に従う）
+  // 費用のグラフで自分で選んだ日を覚える（今日を選び直したときも含む。一度も選んでいなければ空のまま）
+  let pickedDate = "";
+  document.addEventListener("change", guard(e => {
+    const t = e.target;
+    if (t && t.name === "cost-day" && t.checked) pickedDate = t.dataset.date || "";
+  }));
+
+  // 新しい <main> に置き換える。スクロールの位置と、自分で選んだ日を戻す。
+  // 一度も選んでいなければ新しい画面の今日に従い、選んだ日が新しい画面に無ければ（月が変わった）忘れて今日に従う
   const swap = next => {
-    const y = window.scrollY, picked = document.querySelector('input[name="cost-day"]:checked');
-    const date = picked && !picked.defaultChecked ? picked.dataset.date : "";
+    const y = window.scrollY, date = pickedDate;
     main().replaceWith(document.adoptNode(next));
-    skew = skewOf(main());
-    if (date) for (const radio of document.querySelectorAll('input[name="cost-day"]')) if (radio.dataset.date === date) radio.checked = true;
+    skew = Math.min(skew, skewOf(main()));
+    if (date) {
+      let found = false;
+      for (const radio of document.querySelectorAll('input[name="cost-day"]')) if (radio.dataset.date === date) { radio.checked = true; found = true; }
+      if (!found) pickedDate = "";
+    }
     tick();
     window.scrollTo(0, y);
   };
@@ -116,8 +131,11 @@ try {
     clearTimeout(limit);
     loading = false;
     if (ok) {
-      synced = true; pageWait = 5;
-      if (again && lastMark !== pageMark()) refresh();  // 読んでいる間に次の知らせが来ていた
+      pageWait = 5;
+      // 読んだ画面が、届いた中でいちばん新しい目印と同じなら追いついた。読んでいる間に次の知らせが来ていたら、
+      // もう一度読む（追いつくまでは「自動更新」に戻さない）。どちらでもなければ、画面のほうが新しい（次の知らせで同じになる）
+      if (lastMark === pageMark()) synced = true;
+      else if (again) refresh();
     } else {
       // 今の画面を残し、あいだをあけて読み直す。知らせのつながりは閉じない
       synced = false;
@@ -128,13 +146,13 @@ try {
   };
 
   const onMark = e => {
-    lastMark = e.data; sseOk = true; sseWait = 5;
+    lastMark = e.data; sseOk = true; decided = true; sseWait = 5;
     arm();
     if (lastMark === pageMark()) { synced = true; pageWait = 5; clearTimeout(pageTimer); pageTimer = 0; }
     else if (!pageTimer) refresh();
     show();
   };
-  const down = () => { sseOk = false; synced = false; show(); };
+  const down = () => { sseOk = false; synced = false; decided = true; show(); };
   const retry = () => {
     down();
     if (es) { es.close(); es = null; }
@@ -615,6 +633,7 @@ ul.list li.day{background:none;border:0;padding:12px 2px 2px;margin:0;color:var(
 .pills{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .live{font-size:.8rem;color:var(--muted);white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
 .live i{width:7px;height:7px;border-radius:50%;background:var(--ok);display:inline-block}
+.live.wait{visibility:hidden}
 .live.on i{animation:beat 2s ease-out infinite}
 .live.off{color:var(--warn)}
 .live.off i{background:var(--warn)}
@@ -772,7 +791,7 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
         # 自動更新は script が行う。JavaScript が無効のときだけ、60秒ごとに / を読み直す
         refresh = '<noscript><meta http-equiv="refresh" content="60;url=/"></noscript>' if first_page else ""
         refresh_note = "変化があればすぐ画面が変わります。" if first_page else ""
-        badge = ('<span id="live" class="live on"><i></i><span id="live-text">自動更新</span></span>'
+        badge = ('<span id="live" class="live wait"><i></i><span id="live-text">自動更新</span></span>'
                  if first_page else "")
         pills = f'<span class="pills">{pill}{badge}</span>'
         # 画面の入れ替えで <main> ごと新しくなるので、時刻と目印は <main> に付ける。目印は1ページ目だけ

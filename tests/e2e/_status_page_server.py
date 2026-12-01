@@ -22,7 +22,7 @@ from pathlib import Path
 import uvicorn
 
 from docs_worker.job_store import DocKind, JobStore, Stage
-from docs_worker.web import STATUS_PAGE_PATH, create_app
+from docs_worker.web import STATUS_EVENTS_PATH, STATUS_PAGE_PATH, create_app
 
 INTAKE_KEY = "e2e-" + "k" * 36  # 一時 DB への受付だけに使う、秘密ではない値
 
@@ -45,6 +45,7 @@ class _PageFaults:
         self.fail_next = 0          # 次の N 回を 502 にする
         self.delay_next = 0.0       # 次の1回だけ、この秒数遅らせる
         self.stall = False          # True の間、本文を途中まで返して止まる
+        self.hold_events = False    # True の間、知らせの入口が返事を始めない（つながりかけのまま）
         self.page_requests = 0
         self.last_page_request_at = 0.0  # 最後に画面を読みに来た時刻（time.time()）
         self.max_concurrent = 0
@@ -57,6 +58,9 @@ class _PageFaults:
             return
         path = scope["path"]
         self.requests_by_path[path] = self.requests_by_path.get(path, 0) + 1
+        if path == STATUS_EVENTS_PATH:
+            while self.hold_events:
+                await asyncio.sleep(0.05)
         if path != STATUS_PAGE_PATH:
             await self.app(scope, receive, send)
             return
@@ -164,7 +168,7 @@ class StatusPageServer:
         """サーバーを止める（待ち受けを閉じる）。DB はそのまま残る。"""
         if self._server is None:
             return
-        self.faults.stall = False
+        self.faults.stall = self.faults.hold_events = False
         self._app.state.shutting_down.set()  # 開いている知らせを、本物と同じ合図で閉じる
         self._server.should_exit = True
         self._thread.join(10)

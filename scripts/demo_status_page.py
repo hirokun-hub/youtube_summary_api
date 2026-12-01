@@ -2,7 +2,10 @@
 
 本物の状態ページのコード（docs_worker/web.py の create_app）を手元で動かし、写した DB の上で、worker の代わりに
 見本の1本を、本物と同じ保存の操作・同じ順（字幕 → 要約 → 文書）で進める。外部（字幕 API・OpenAI・Google）は呼ばない。
-写した DB は一時フォルダへ複製して使い、元のファイルは変えない。待ち受けは --host で指定した住所だけ。
+写した DB は一時フォルダへ複製して使い、元のファイルは変えない。止めるときに複製を消す。
+待ち受けは --host で指定した住所だけ。指定できるのは、自分だけに見える 127.0.0.1 か、Tailscale の住所（100.64.0.0/10）だけ
+（0.0.0.0 や LAN の住所では起動しない。写した DB の題名や文書のリンクを、Tailscale の外へ出さないため）。
+写した DB にあった待ち・処理中の1本と一時停止は、デモの見本と混ざらないように、複製の中で切り離す。
 
 使い方（リポジトリの一番上で）:
   .venv/bin/python scripts/demo_status_page.py 写したDB --host 100.x.x.x --port 8460
@@ -11,6 +14,7 @@
 """
 
 import argparse
+import ipaddress
 import random
 import secrets
 import shutil
@@ -19,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -27,6 +32,7 @@ import uvicorn
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from docs_worker.job_store import DocKind, JobStatus, JobStore, Stage  # noqa: E402
+from docs_worker.main import _WorkerServer  # noqa: E402
 from docs_worker.web import create_app  # noqa: E402
 
 CAPTION_SECONDS = 4            # 字幕の段階を見せる時間
@@ -36,6 +42,20 @@ FAILED_DOCUMENT_SECONDS = 25   # 失敗文書の段階を見せる時間（読�
 IDLE_SECONDS = 12              # 1本終わってから、次の見本を受け付けるまで
 QUEUED_SECONDS = 4             # 受け付けてから、処理中にするまで（待ちの帯が変わるのを見せる）
 MODES = ("normal", "caption_failed", "summary_failed")
+TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale が端末に割り当てる住所の範囲
+PARKED_UNTIL = 9_999_999_999.0  # 写した DB にあった待ちの1本を、デモの間は取り出さない（遠い先の時刻）
+
+
+def checked_host(host: str) -> str:
+    """待ち受ける住所を確かめる。127.0.0.1 の仲間か Tailscale の住所だけを通し、それ以外は起動を止める。"""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        raise SystemExit(f"--host は IP アドレスで指定してください（名前は使えません）: {host!r}") from None
+    if address.version == 4 and (address.is_loopback or address in TAILSCALE_NET):
+        return host
+    raise SystemExit(f"--host に指定できるのは 127.0.0.1 か Tailscale の住所（100.64.0.0/10）だけです: {host!r}"
+                     "（0.0.0.0 や LAN の住所では、Tailscale の外からも見えてしまいます）")
 
 
 def now() -> datetime:
@@ -52,6 +72,26 @@ def load_samples(store: JobStore) -> list[dict]:
              "seconds": float(j.summary_seconds or 20.0), "cost_usd": float(j.cost_usd or 0.01)} for j in jobs]
 
 
+def detach_inherited(store: JobStore) -> int:
+    """写した DB にあった、終わっていない1本と一時停止を、デモの見本から切り離す（複製した DB にだけ書く）。
+
+    処理中だった1本は待ちへ戻し、待ち・やり直し待ちの1本は、デモの間は取り出されない時刻へ送る（中身は変えない）。
+    一時停止は解く（止まったままだと、見本が1本も始まらない）。切り離した本数を返す。"""
+    store.requeue_interrupted(now())
+    store.resume()
+    with store._tx() as conn:
+        cursor = conn.execute("UPDATE jobs SET not_before = ? WHERE status IN (?, ?)",
+                              (PARKED_UNTIL, JobStatus.QUEUED, JobStatus.RETRY_WAIT))
+        return cursor.rowcount
+
+
+def _claim(store: JobStore, job_id: str) -> None:
+    """デモが受け付けた1本だけを処理中にする。別の1本が出てきたら、触らずに止める。"""
+    job = store.claim_next(now())
+    if job is None or job.job_id != job_id:
+        raise RuntimeError("デモが受け付けた1本を処理中にできませんでした")
+
+
 def _skip_retry_wait(store: JobStore, job_id: str) -> None:
     """デモだけの近道：1回目の失敗のあとの「やり直し待ち（1分）」を待たずに、すぐ2回目へ進める（複製した DB にだけ書く）。"""
     with store._tx() as conn:
@@ -62,21 +102,19 @@ def _fail_twice(store: JobStore, job_id: str, stage: str, failure: dict, wait_se
     """同じ段階で2回失敗させて、失敗文書を作ると決まった状態にする（本物の record_failure が doc_kind を決める）。"""
     store.record_failure(job_id, stage, failure, now())
     _skip_retry_wait(store, job_id)
-    again = store.claim_next(now())
-    if again is None or again.job_id != job_id:
-        raise RuntimeError("デモの見本を、もう一度処理中にできませんでした")
+    _claim(store, job_id)
     time.sleep(wait_seconds)
     store.record_failure(job_id, stage, failure, now())
 
 
 def run_one(store: JobStore, sample: dict, mode: str) -> None:
     """見本の1本を、受付から完了まで進める。"""
-    store.add_videos([(sample["video_id"], sample["source_url"])], now())
+    accepted = store.add_videos([(sample["video_id"], sample["source_url"])], now()).accepted
+    if not accepted:
+        return  # 同じ動画が、写した DB の待ちに残っている。その1本には触らず、次の見本へ
+    job_id = accepted[0]["job_id"]
     time.sleep(QUEUED_SECONDS)
-    job = store.claim_next(now())
-    if job is None:
-        return
-    job_id = job.job_id
+    _claim(store, job_id)
     title = {"title": (sample["caption"] or {}).get("title"), "channel_name": (sample["caption"] or {}).get("channel_name")}
     time.sleep(CAPTION_SECONDS)
     if mode == "caption_failed":
@@ -111,35 +149,64 @@ def simulate(store: JobStore, samples: list[dict], first_mode: str) -> None:
         time.sleep(IDLE_SECONDS)
 
 
-def main() -> None:
+def copy_database(source_path: Path, work_db: Path) -> None:
+    """元は読み取り専用で開いて、複製する。"""
+    source = sqlite3.connect(f"file:{source_path.resolve()}?mode=ro", uri=True)
+    try:
+        target = sqlite3.connect(work_db)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+    finally:
+        source.close()
+
+
+def cleanup_lifespan(work_dir: Path):
+    """止めるときに、複製した DB を消す。uvicorn は、シグナルで止まり終えたあとに同じシグナルを自分へ送り直すので、
+    main() の finally は動かない。片付けは、その前に動くアプリの終了処理（lifespan の shutdown）に置く。"""
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    return lifespan
+
+
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("db", help="写した DB（このファイルは変えない。複製して使う）")
-    parser.add_argument("--host", required=True, help="待ち受ける住所（Tailscale の住所か 127.0.0.1）")
+    parser.add_argument("--host", required=True, help="待ち受ける住所（127.0.0.1 か Tailscale の住所だけ）")
     parser.add_argument("--port", type=int, default=8460)
     parser.add_argument("--first", choices=MODES, default="normal", help="最初に流す見本")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    host = checked_host(args.host)  # 複製を作る前・待ち受ける前に確かめる
 
     work_dir = Path(tempfile.mkdtemp(prefix="status-demo-"))
     work_db = work_dir / "worker.db"
-    source = sqlite3.connect(f"file:{Path(args.db).resolve()}?mode=ro", uri=True)  # 元は読み取り専用で開いて複製する
     try:
-        target = sqlite3.connect(work_db)
-        source.backup(target)
-        target.close()
-    finally:
-        source.close()
-    store = JobStore(work_db)
-    store.requeue_interrupted(now())  # 写した時点で処理中だった1本があれば、待ちへ戻す（デモの見本と混ざらないように）
-    samples = load_samples(store)
-    if not samples:
+        copy_database(Path(args.db), work_db)
+        store = JobStore(work_db)
+        detached = detach_inherited(store)
+        samples = load_samples(store)
+        if not samples:
+            raise SystemExit("写した DB に、見本にできる完了済みの記録がありません")
+    except BaseException:
         shutil.rmtree(work_dir, ignore_errors=True)
-        sys.exit("写した DB に、見本にできる完了済みの記録がありません")
+        raise
     threading.Thread(target=simulate, args=(store, samples, args.first), daemon=True).start()
-    origin = f"http://{args.host}:{args.port}"
-    app = create_app(store, secrets.token_urlsafe(32), 155.0, status_page_origin=origin)
-    print(f"デモ: {origin}/ （複製した DB: {work_db}。止めるには Ctrl+C）", flush=True)
+    origin = f"http://{host}:{args.port}"
+    app = create_app(store, secrets.token_urlsafe(32), 155.0, status_page_origin=origin,
+                     lifespan=cleanup_lifespan(work_dir))
+    print(f"デモ: {origin}/ （複製した DB: {work_db}。切り離した待ち: {detached}本。止めるには Ctrl+C）", flush=True)
+    # 止めるときは、本番と同じ仕組みで、開いている知らせを先に閉じる（開いたままだと uvicorn が止まらない）
+    config = uvicorn.Config(app, host=host, port=args.port, log_level="warning", access_log=False,
+                            server_header=False, timeout_graceful_shutdown=5)
     try:
-        uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False, server_header=False)
+        _WorkerServer(config, app.state.shutting_down).run()
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
