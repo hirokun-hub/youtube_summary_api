@@ -177,6 +177,35 @@ def test_e2e_03_reconnects_without_breaking_the_screen():
         assert browser.js("window.__greenWhileStale") is False, "古い画面のまま「自動更新」に戻りました"
         assert server.faults.page_requests == page_before + 3
 
+        # --- 知らせが切れている間に読み終えた画面では「自動更新」に戻さない（2回目の再レビュー youtube:8） ---
+        # 切れる前に始めた読み込みが、切れている間に終わる。つなぎ直したあとの最初の目印は、その画面より新しい。
+        # その新しい画面（3秒遅れて届く）が出るまで「再接続中」のまま。変化は、書き込み1回で済む受付（待ちの本数）で起こす
+        browser.wait_for(BADGE_ON, 5, "自動更新")
+        waiting = 'document.querySelector(".strip .val").textContent'
+        count = int(browser.js(waiting).rstrip("本"))
+        browser.js('(window.__greenWhileStale = false, window.__watch = setInterval(() => {'
+                   f' if ({waiting} === "{count + 1}本" && document.getElementById("live").className === "live on")'
+                   ' window.__greenWhileStale = true; }, 20), true)')
+        server.faults.delay_next = 3.0
+        page_before = server.faults.page_requests
+        server.accept()
+        _wait(lambda: server.faults.page_requests == page_before + 1, 5, "画面を読みに来る")
+        server.faults.hold_events = True  # つなぎ直しは、返事を待たせておく（エラーにしない）
+        server.faults.drop_events()       # 知らせだけを切る（画面の入口は生きたまま）
+        browser.wait_for(BADGE_OFF, 5, "知らせが切れたら「再接続中」")
+        server.accept()  # 切れている間の変化
+        # つなぎ直しが待たされている間は、外からの問い合わせが遅くなるので、長めに待つ
+        browser.wait_for(f'{waiting} === "{count + 1}本"', 20, "切れている間に、1本目までの画面が届く")
+        assert browser.js(BADGE_OFF) is True and server.faults.page_requests == page_before + 1
+        server.faults.delay_next = 3.0  # つなぎ直したあとの読み込みも、3秒遅れて届く
+        server.faults.hold_events = False  # 知らせが戻る。最初の目印は、いまの画面より新しい
+        _wait(lambda: server.faults.page_requests == page_before + 2, 5, "つなぎ直して、新しい目印で画面を読みに来る")
+        browser.wait_for(f'{BADGE_ON} && {waiting} === "{count + 2}本"', 20, "2本目まで追いついてから「自動更新」")
+        # 判定は、ページの中で20ミリ秒ごとに見張った結果で行う（外からの問い合わせは、1回に数秒かかることがある）
+        assert browser.js("window.__greenWhileStale") is False, "知らせが戻った直後、古い画面のまま「自動更新」に戻りました"
+        assert browser.js("window.__e2eKeep") == 1
+        browser.js("(clearInterval(window.__watch), true)")
+
         # --- 画面がなかなか届かない：2秒は「自動更新」のまま待ち、それでも古い画面のままなら「再接続中」（再レビュー youtube:8 の指摘2） ---
         browser.js('(window.__offAt = 0, window.__onAt = 0, window.__watch = setInterval(() => {'
                    ' const off = document.getElementById("live").className === "live off";'

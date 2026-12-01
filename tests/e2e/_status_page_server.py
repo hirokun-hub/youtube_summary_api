@@ -46,12 +46,17 @@ class _PageFaults:
         self.delay_next = 0.0       # 次の1回だけ、この秒数遅らせる
         self.stall = False          # True の間、本文を途中まで返して止まる
         self.hold_events = False    # True の間、知らせの入口が返事を始めない（つながりかけのまま）
+        self.drops = 0              # drop_events() を呼んだ回数（開いている知らせは、数が変わったら切る）
         self.page_requests = 0
         self.last_page_request_at = 0.0  # 最後に画面を読みに来た時刻（time.time()）
         self.page_request_times: list[float] = []  # 画面を読みに来た時刻の並び（time.monotonic()）
         self.max_concurrent = 0
         self._concurrent = 0
         self.requests_by_path: dict[str, int] = {}
+
+    def drop_events(self) -> None:
+        """いま開いている知らせを切る（画面の入口は生きたまま）。hold_events と合わせると、つなぎ直しを待たせておける。"""
+        self.drops += 1
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -62,6 +67,18 @@ class _PageFaults:
         if path == STATUS_EVENTS_PATH:
             while self.hold_events:
                 await asyncio.sleep(0.05)
+            drops = self.drops
+            stream = asyncio.ensure_future(self.app(scope, receive, send))
+            while not stream.done():
+                if self.drops != drops:
+                    stream.cancel()
+                    break
+                await asyncio.sleep(0.05)
+            try:
+                await stream
+            except asyncio.CancelledError:
+                pass
+            return
         if path != STATUS_PAGE_PATH:
             await self.app(scope, receive, send)
             return
