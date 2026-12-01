@@ -81,7 +81,7 @@ try {
 
   const pageMark = () => main().dataset.mark || "";
   let es = null, sseOk = false, synced = false, decided = false, lastMark = "", sseWait = 5, sseTimer = 0, watchdog = 0;
-  let loading = false, again = false, pageWait = 5, pageTimer = 0;
+  let loading = false, again = false, pageWait = 5, pageTimer = 0, staleTimer = 0;
   // 「自動更新」と出すのは、知らせが届いていて、画面が届いた中でいちばん新しい目印に追いついているときだけ。
   // 開いた直後、最初の知らせが届く（か、つながらないと分かる）までは、札を出さない（場所だけ取っておく）
   const show = () => {
@@ -97,6 +97,16 @@ try {
     const t = e.target;
     if (t && t.name === "cost-day" && t.checked) pickedDate = t.dataset.date || "";
   }));
+
+  // 新しい目印が届いたのに、画面がなかなか追いつかないとき：2秒は「自動更新」のまま待ち（ふつうは一瞬で追いつく。
+  // 変化のたびに札を赤くしない）、2秒たっても古い画面のままなら「再接続中」にする。追いついたら caughtUp で戻す
+  const STALE_GRACE_MS = 2000;
+  const behind = () => {
+    if (staleTimer) return;
+    staleTimer = setTimeout(guard(() => { staleTimer = 0; if (lastMark !== pageMark()) { synced = false; show(); } }), STALE_GRACE_MS);
+  };
+  const notBehind = () => { clearTimeout(staleTimer); staleTimer = 0; };
+  const caughtUp = () => { notBehind(); synced = true; };
 
   // 新しい <main> に置き換える。スクロールの位置と、自分で選んだ日を戻す。
   // 一度も選んでいなければ新しい画面の今日に従い、選んだ日が新しい画面に無ければ（月が変わった）忘れて今日に従う
@@ -134,9 +144,11 @@ try {
       pageWait = 5;
       // 読んだ画面が、届いた中でいちばん新しい目印と同じなら追いついた。読んでいる間に次の知らせが来ていたら、
       // もう一度読む（追いつくまでは「自動更新」に戻さない）。どちらでもなければ、画面のほうが新しい（次の知らせで同じになる）
-      if (lastMark === pageMark()) synced = true;
+      if (lastMark === pageMark()) caughtUp();
       else if (again) refresh();
+      else notBehind();
     } else {
+      notBehind();
       // 今の画面を残し、あいだをあけて読み直す。知らせのつながりは閉じない
       synced = false;
       pageTimer = setTimeout(refresh, pageWait * 1000);
@@ -148,11 +160,11 @@ try {
   const onMark = e => {
     lastMark = e.data; sseOk = true; decided = true; sseWait = 5;
     arm();
-    if (lastMark === pageMark()) { synced = true; pageWait = 5; clearTimeout(pageTimer); pageTimer = 0; }
-    else if (!pageTimer) refresh();
+    if (lastMark === pageMark()) { caughtUp(); pageWait = 5; clearTimeout(pageTimer); pageTimer = 0; }
+    else { behind(); if (!pageTimer) refresh(); }
     show();
   };
-  const down = () => { sseOk = false; synced = false; decided = true; show(); };
+  const down = () => { notBehind(); sseOk = false; synced = false; decided = true; show(); };
   const retry = () => {
     down();
     if (es) { es.close(); es = null; }

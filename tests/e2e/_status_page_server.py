@@ -48,6 +48,7 @@ class _PageFaults:
         self.hold_events = False    # True の間、知らせの入口が返事を始めない（つながりかけのまま）
         self.page_requests = 0
         self.last_page_request_at = 0.0  # 最後に画面を読みに来た時刻（time.time()）
+        self.page_request_times: list[float] = []  # 画面を読みに来た時刻の並び（time.monotonic()）
         self.max_concurrent = 0
         self._concurrent = 0
         self.requests_by_path: dict[str, int] = {}
@@ -66,6 +67,7 @@ class _PageFaults:
             return
         self.page_requests += 1
         self.last_page_request_at = time.time()
+        self.page_request_times.append(time.monotonic())
         self._concurrent += 1
         self.max_concurrent = max(self.max_concurrent, self._concurrent)
         try:
@@ -149,6 +151,7 @@ class StatusPageServer:
         self.faults = _PageFaults(self._app)
         if previous is not None:  # 動かし直しても、数えた数は引き継ぐ
             self.faults.page_requests = previous.page_requests
+            self.faults.page_request_times = previous.page_request_times
             self.faults.requests_by_path = previous.requests_by_path
         config = uvicorn.Config(self.faults, host=self.host, port=self.port, log_level="warning", access_log=False,
                                 server_header=False, timeout_graceful_shutdown=2, lifespan="off")

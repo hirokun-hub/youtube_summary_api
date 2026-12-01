@@ -147,17 +147,40 @@ def test_e2e_03_reconnects_without_breaking_the_screen():
         assert browser.js("window.__greenWhileStale") is False, "古い画面のまま「自動更新」に戻りました"
         assert server.faults.page_requests == page_before + 3
 
-        # --- 画面の読み込みの本文が途中で止まる：10秒（＋1秒）で打ち切って「再接続中」。生存確認が届いても戻らない ---
+        # --- 画面がなかなか届かない：2秒は「自動更新」のまま待ち、それでも古い画面のままなら「再接続中」（再レビュー youtube:8 の指摘2） ---
+        browser.js('(window.__offAt = 0, window.__onAt = 0, window.__watch = setInterval(() => {'
+                   ' const off = document.getElementById("live").className === "live off";'
+                   ' if (!window.__offAt && off) window.__offAt = Date.now();'
+                   ' if (window.__offAt && !window.__onAt && !off) window.__onAt = Date.now(); }, 20), true)')
+        server.faults.delay_next = 4.0
+        page_before = server.faults.page_requests
+        server.complete_new("なかなか届かない画面の動画")
+        _wait(lambda: server.faults.page_requests == page_before + 1, 5, "画面を読みに来る")
+        browser.wait_for(f'{BADGE_ON} && {has_text("なかなか届かない画面の動画")}', 8, "届いたら最新になり「自動更新」")
+        slow = browser.js("[window.__offAt, window.__onAt]")
+        measured["新しい目印が届いてから、古い画面のまま「再接続中」になるまで"] = slow[0] / 1000 - server.faults.last_page_request_at
+        assert 1.5 <= measured["新しい目印が届いてから、古い画面のまま「再接続中」になるまで"] <= 2.6, measured
+        assert 3.5 <= slow[1] / 1000 - server.faults.last_page_request_at <= 5.0, slow  # 画面が届いたら（4秒後）戻る
+        browser.js("(clearInterval(window.__watch), true)")
+        # すぐ届く画面では、札は「自動更新」のまま（変化のたびに赤くならない）
+        browser.js('(window.__everOff = false, window.__watch = setInterval(() => {'
+                   ' if (document.getElementById("live").className !== "live on") window.__everOff = true; }, 20), true)')
+        for n in range(3):
+            server.complete_new(f"すぐ届く画面の動画 {n + 1}")
+            browser.wait_for(has_text(f"すぐ届く画面の動画 {n + 1}"), 5, "すぐ最新になる")
+        assert browser.js("window.__everOff") is False, "すぐ届く画面なのに、札が「自動更新」でなくなりました"
+        browser.js("(clearInterval(window.__watch), true)")
+
+        # --- 画面の読み込みの本文が途中で止まる：10秒（＋1秒）で打ち切る。その間も、生存確認が届いても「自動更新」に戻らない ---
         server.faults.stall = True
         page_before = server.faults.page_requests
-        # 「再接続中」になった時刻は、ページの中で記録する（ブラウザへ聞きに行く往復の時間を、測った値に混ぜない）
-        browser.js('(window.__offAt = 0, setInterval(() => { if (!window.__offAt &&'
-                   ' document.getElementById("live").className === "live off") window.__offAt = Date.now(); }, 20), true)')
         server.complete_new("本文が止まったあとに出る動画")
         _wait(lambda: server.faults.page_requests == page_before + 1, 5, "画面を読みに来る")
-        assert browser.js(BADGE_ON) is True  # 読んでいる間は、前の画面のまま
-        browser.wait_for("window.__offAt > 0", 13, "本文が止まったら打ち切って「再接続中」")
-        measured["本文が止まってから打ち切るまで"] = browser.js("window.__offAt") / 1000 - server.faults.last_page_request_at
+        browser.wait_for(BADGE_OFF, 4, "古い画面のまま2秒たったら「再接続中」")
+        # 打ち切りは10秒。打ち切ったあと5秒あけて読み直すので、次に読みに来るのは約15秒後（札は先に赤くなるので、読みに来た時刻で測る）
+        _wait(lambda: server.faults.page_requests == page_before + 2, 20, "打ち切って、読み直しに来る")
+        times = server.faults.page_request_times
+        measured["本文が止まってから打ち切るまで"] = times[-1] - times[-2] - 5.0
         assert 9.5 <= measured["本文が止まってから打ち切るまで"] <= 11.0, measured  # 10秒（＋1秒）以内
         assert not browser.js(has_text("本文が止まったあとに出る動画"))
         # 生存確認（20秒ごと）が届く間も「自動更新」に戻らない（読み直しも、止まっている間は打ち切られる）

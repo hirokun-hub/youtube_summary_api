@@ -7,6 +7,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -45,30 +46,125 @@ def _source_db(path: Path, processing: bool = False, paused: bool = False) -> Pa
     return path
 
 
-# --- 指摘1：待ち受け先は 127.0.0.1 か Tailscale の住所だけ ---
+# --- 待ち受け先は、127.0.0.1 か、この端末に Tailscale が割り当てている住所だけ ---
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "100.104.162.52", "100.64.0.1", "100.127.255.254"])
-def test_demo_accepts_loopback_and_tailscale_addresses(host):
+MY_TAILSCALE = "100.104.162.52"
+
+
+@pytest.fixture
+def tailscale(monkeypatch):
+    """この端末の Tailscale の住所を、決まった値にする（本物の Tailscale には聞かない）。"""
+    monkeypatch.setattr(demo, "tailscale_addresses", lambda: {MY_TAILSCALE})
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", MY_TAILSCALE])
+def test_demo_accepts_loopback_and_its_own_tailscale_address(tailscale, host):
     assert demo.checked_host(host) == host
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.10", "10.0.0.5", "172.16.0.1", "100.63.255.255", "100.128.0.1",
                                   "8.8.8.8", "::", "::1", "localhost", "example.com", ""])
-def test_demo_refuses_every_other_address(host):
+def test_demo_refuses_every_other_address(tailscale, host):
     with pytest.raises(SystemExit):
         demo.checked_host(host)
 
 
-@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.10"])
-def test_demo_does_not_copy_or_listen_for_a_refused_address(tmp_path, monkeypatch, host):
-    """全インターフェースや LAN の住所では、複製も待ち受けも始まらない。"""
+@pytest.mark.parametrize("host", ["100.64.0.1", "100.104.162.53", "100.127.255.254"])
+def test_demo_refuses_an_address_in_the_range_that_tailscale_did_not_assign(tailscale, host):
+    """100.64.0.0/10 の中でも、この端末に割り当てられていない住所（ほかの VPN や回線の住所かもしれない）は通さない。"""
+    with pytest.raises(SystemExit) as stop:
+        demo.checked_host(host)
+    assert "割り当てている住所ではありません" in str(stop.value.code)
+
+
+def test_demo_refuses_a_tailscale_range_address_when_tailscale_cannot_be_asked(monkeypatch):
+    monkeypatch.setattr(demo.shutil, "which", lambda command: None)  # tailscale のコマンドが無い
+    assert demo.tailscale_addresses() == set()
+    with pytest.raises(SystemExit):
+        demo.checked_host(MY_TAILSCALE)
+    assert demo.checked_host("127.0.0.1") == "127.0.0.1"  # 自分だけに見える住所は、聞かなくても通す
+
+
+def test_tailscale_addresses_reads_the_command_output(monkeypatch):
+    monkeypatch.setattr(demo.shutil, "which", lambda command: "/fake/tailscale")
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="100.104.162.52\n", stderr="")
+
+    monkeypatch.setattr(demo.subprocess, "run", fake_run)
+    assert demo.tailscale_addresses() == {"100.104.162.52"}
+    assert calls == [["/fake/tailscale", "ip", "-4"]]
+
+
+def _work_dirs() -> set:
+    return set(Path(tempfile.gettempdir()).glob("status-demo-*"))
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.10", "100.64.0.1"])
+def test_demo_does_not_copy_or_listen_for_a_refused_address(tmp_path, monkeypatch, tailscale, host):
+    """全インターフェース・LAN の住所・割り当てられていない住所では、複製も待ち受けも始まらない。"""
     source = _source_db(tmp_path / "copy.db")
-    started = []
+    started, before = [], _work_dirs()
     monkeypatch.setattr(demo, "copy_database", lambda *a: started.append("copy"))
     monkeypatch.setattr(demo._WorkerServer, "run", lambda self: started.append("listen"))
     with pytest.raises(SystemExit) as stop:
         demo.main([str(source), "--host", host, "--port", "8469"])
-    assert "Tailscale" in str(stop.value.code) and started == []
+    assert "Tailscale" in str(stop.value.code) and started == [] and _work_dirs() == before
+
+
+# --- 起動に失敗したら、複製した DB を残さない ---
+
+@pytest.mark.parametrize("port", ["0", "65536", "-1", "abc"])
+def test_demo_refuses_a_bad_port_before_copying(tmp_path, monkeypatch, port):
+    source = _source_db(tmp_path / "copy.db")
+    started, before = [], _work_dirs()
+    monkeypatch.setattr(demo, "copy_database", lambda *a: started.append("copy"))
+    monkeypatch.setattr(demo._WorkerServer, "run", lambda self: started.append("listen"))
+    with pytest.raises(SystemExit):
+        demo.main([str(source), "--host", "127.0.0.1", "--port", port])
+    assert started == [] and _work_dirs() == before
+
+
+def test_demo_removes_its_copy_when_startup_fails_after_copying(tmp_path, monkeypatch):
+    """複製のあとの組み立てや待ち受けで失敗しても、複製は残らない。"""
+    source = _source_db(tmp_path / "copy.db")
+    before = _work_dirs()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("組み立てに失敗")
+
+    monkeypatch.setattr(demo, "create_app", boom)
+    with pytest.raises(RuntimeError):
+        demo.main([str(source), "--host", "127.0.0.1", "--port", "8469"])
+    assert _work_dirs() == before
+
+    monkeypatch.undo()
+    monkeypatch.setattr(demo._WorkerServer, "run", lambda self: (_ for _ in ()).throw(OSError("address already in use")))
+    monkeypatch.setattr(demo, "simulate", lambda *a: None)
+    with pytest.raises(OSError):
+        demo.main([str(source), "--host", "127.0.0.1", "--port", "8469"])
+    assert _work_dirs() == before
+
+
+def test_demo_stops_with_a_reason_when_every_sample_is_already_waiting(tmp_path, monkeypatch, capsys):
+    """見本の候補がすべて、写した DB の待ちに残っているときは、何も流れないまま動かさず、理由を出して止まる。"""
+    source = _source_db(tmp_path / "copy.db")
+    JobStore(source).add_videos([(f"sample{n:05d}", f"https://youtu.be/sample{n:05d}") for n in range(3)], T0)
+    before = _work_dirs()
+    monkeypatch.setattr(demo._WorkerServer, "run", lambda self: pytest.fail("待ち受けが始まりました"))
+    with pytest.raises(SystemExit) as stop:
+        demo.main([str(source), "--host", "127.0.0.1", "--port", "8469"])
+    assert "見本にできる記録がありません" in str(stop.value.code) and _work_dirs() == before
+
+
+def test_demo_samples_leave_out_videos_still_waiting_before_limiting(tmp_path):
+    source = _source_db(tmp_path / "copy.db")
+    store = JobStore(source)
+    store.add_videos([("sample00002", "https://youtu.be/sample00002")], T0)  # いちばん新しい完了と同じ動画が、待ちにある
+    demo.detach_inherited(store)
+    assert sorted(s["video_id"] for s in demo.load_samples(store)) == ["sample00000", "sample00001"]
 
 
 # --- 指摘5：写した DB にあった1本と一時停止から切り離す ---
@@ -128,8 +224,10 @@ def test_demo_skips_a_sample_that_is_already_waiting_in_the_copy(tmp_path, monke
     demo.detach_inherited(store)
     before = _rows(source)
     monkeypatch.setattr(demo.time, "sleep", lambda seconds: None)
-    sample = next(s for s in demo.load_samples(store) if s["video_id"] == "sample00000")
-    demo.run_one(store, sample, "normal")
+    assert all(s["video_id"] != "sample00000" for s in demo.load_samples(store))  # 候補からは外れる
+    sample = {"video_id": "sample00000", "source_url": "https://youtu.be/sample00000", "caption": {"title": "t"},
+              "summary": {"summary_markdown": "x"}, "seconds": 0.0, "cost_usd": 0.01}
+    demo.run_one(store, sample, "normal")  # それでも渡されたときは、触らずに次へ進む
     assert _rows(source) == before
 
 

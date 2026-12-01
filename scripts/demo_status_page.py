@@ -3,7 +3,7 @@
 本物の状態ページのコード（docs_worker/web.py の create_app）を手元で動かし、写した DB の上で、worker の代わりに
 見本の1本を、本物と同じ保存の操作・同じ順（字幕 → 要約 → 文書）で進める。外部（字幕 API・OpenAI・Google）は呼ばない。
 写した DB は一時フォルダへ複製して使い、元のファイルは変えない。止めるときに複製を消す。
-待ち受けは --host で指定した住所だけ。指定できるのは、自分だけに見える 127.0.0.1 か、Tailscale の住所（100.64.0.0/10）だけ
+待ち受けは --host で指定した住所だけ。指定できるのは、自分だけに見える 127.0.0.1 か、この端末に Tailscale が割り当てている住所だけ
 （0.0.0.0 や LAN の住所では起動しない。写した DB の題名や文書のリンクを、Tailscale の外へ出さないため）。
 写した DB にあった待ち・処理中の1本と一時停止は、デモの見本と混ざらないように、複製の中で切り離す。
 
@@ -19,6 +19,7 @@ import random
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -46,16 +47,55 @@ TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale が端末に�
 PARKED_UNTIL = 9_999_999_999.0  # 写した DB にあった待ちの1本を、デモの間は取り出さない（遠い先の時刻）
 
 
+TAILSCALE_COMMANDS = ("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+
+
+def tailscale_addresses() -> set[str]:
+    """この端末に Tailscale が割り当てている IPv4 の住所（`tailscale ip -4`）。調べられなければ空。"""
+    for command in TAILSCALE_COMMANDS:
+        path = shutil.which(command)
+        if not path:
+            continue
+        try:
+            result = subprocess.run([path, "ip", "-4"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0:
+            return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+    return set()
+
+
 def checked_host(host: str) -> str:
-    """待ち受ける住所を確かめる。127.0.0.1 の仲間か Tailscale の住所だけを通し、それ以外は起動を止める。"""
+    """待ち受ける住所を確かめる。通すのは、127.0.0.1 の仲間か、この端末に Tailscale が割り当てている住所だけ。
+
+    100.64.0.0/10 の範囲に入っているだけでは通さない（ほかの VPN や回線の会社も同じ範囲を使うことがある）。
+    Tailscale に聞いて、この端末の住所と一致したときだけ通す。聞けないときも止める。"""
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
         raise SystemExit(f"--host は IP アドレスで指定してください（名前は使えません）: {host!r}") from None
-    if address.version == 4 and (address.is_loopback or address in TAILSCALE_NET):
+    if address.version == 4 and address.is_loopback:
         return host
-    raise SystemExit(f"--host に指定できるのは 127.0.0.1 か Tailscale の住所（100.64.0.0/10）だけです: {host!r}"
+    if address.version == 4 and address in TAILSCALE_NET:
+        assigned = tailscale_addresses()
+        if str(address) in assigned:
+            return host
+        raise SystemExit(f"--host の {host!r} は、この端末に Tailscale が割り当てている住所ではありません"
+                         f"（Tailscale が答えた住所: {sorted(assigned) or '調べられませんでした'}）。"
+                         "`tailscale ip -4` の住所を指定してください")
+    raise SystemExit(f"--host に指定できるのは 127.0.0.1 か、この端末の Tailscale の住所だけです: {host!r}"
                      "（0.0.0.0 や LAN の住所では、Tailscale の外からも見えてしまいます）")
+
+
+def checked_port(value: str) -> int:
+    """待ち受けるポート（1〜65535）。0 は、空いている番号が勝手に選ばれて、ページに書く住所と合わなくなるので不可。"""
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"ポートは数字で指定してください: {value!r}") from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"ポートは 1〜65535 で指定してください: {value!r}")
+    return port
 
 
 def now() -> datetime:
@@ -63,10 +103,16 @@ def now() -> datetime:
 
 
 def load_samples(store: JobStore) -> list[dict]:
-    """写した DB の完了済みの記録から、見本にする動画（題名・チャンネル名・要約の秒数）を取る。"""
+    """写した DB の完了済みの記録から、見本にする動画（題名・チャンネル名・要約の秒数）を取る。
+
+    同じ動画が、写した DB の待ち・やり直し待ち・処理中に残っているものは、先に外してから数を絞る
+    （その動画は受け付けてもまとめられるだけで、見本として流せないため）。"""
     with store._read() as conn:
-        rows = conn.execute("SELECT * FROM jobs WHERE status = ? AND caption_json IS NOT NULL AND summary_json IS NOT NULL"
-                            " ORDER BY completed_at DESC LIMIT 30", (JobStatus.COMPLETED,)).fetchall()
+        rows = conn.execute(
+            "SELECT * FROM jobs WHERE status = ? AND caption_json IS NOT NULL AND summary_json IS NOT NULL"
+            " AND video_id NOT IN (SELECT video_id FROM jobs WHERE status IN (?, ?, ?))"
+            " ORDER BY completed_at DESC LIMIT 30",
+            (JobStatus.COMPLETED, JobStatus.QUEUED, JobStatus.RETRY_WAIT, JobStatus.PROCESSING)).fetchall()
         jobs = [store._to_job(row) for row in rows]
     return [{"video_id": j.video_id, "source_url": j.source_url, "caption": j.caption, "summary": j.summary,
              "seconds": float(j.summary_seconds or 20.0), "cost_usd": float(j.cost_usd or 0.01)} for j in jobs]
@@ -179,34 +225,33 @@ def cleanup_lifespan(work_dir: Path):
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("db", help="写した DB（このファイルは変えない。複製して使う）")
-    parser.add_argument("--host", required=True, help="待ち受ける住所（127.0.0.1 か Tailscale の住所だけ）")
-    parser.add_argument("--port", type=int, default=8460)
+    parser.add_argument("--host", required=True, help="待ち受ける住所（127.0.0.1 か、この端末の Tailscale の住所だけ）")
+    parser.add_argument("--port", type=checked_port, default=8460, help="待ち受けるポート（1〜65535）")
     parser.add_argument("--first", choices=MODES, default="normal", help="最初に流す見本")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(argv)  # ポートはここで確かめる（複製を作る前）
     host = checked_host(args.host)  # 複製を作る前・待ち受ける前に確かめる
 
     work_dir = Path(tempfile.mkdtemp(prefix="status-demo-"))
-    work_db = work_dir / "worker.db"
-    try:
+    try:  # ここから先は、どこで失敗しても複製を消す（止めるときは、アプリの終了処理が先に消す）
+        work_db = work_dir / "worker.db"
         copy_database(Path(args.db), work_db)
         store = JobStore(work_db)
         detached = detach_inherited(store)
         samples = load_samples(store)
         if not samples:
-            raise SystemExit("写した DB に、見本にできる完了済みの記録がありません")
-    except BaseException:
-        shutil.rmtree(work_dir, ignore_errors=True)
-        raise
-    threading.Thread(target=simulate, args=(store, samples, args.first), daemon=True).start()
-    origin = f"http://{host}:{args.port}"
-    app = create_app(store, secrets.token_urlsafe(32), 155.0, status_page_origin=origin,
-                     lifespan=cleanup_lifespan(work_dir))
-    print(f"デモ: {origin}/ （複製した DB: {work_db}。切り離した待ち: {detached}本。止めるには Ctrl+C）", flush=True)
-    # 止めるときは、本番と同じ仕組みで、開いている知らせを先に閉じる（開いたままだと uvicorn が止まらない）
-    config = uvicorn.Config(app, host=host, port=args.port, log_level="warning", access_log=False,
-                            server_header=False, timeout_graceful_shutdown=5)
-    try:
-        _WorkerServer(config, app.state.shutting_down).run()
+            raise SystemExit("見本にできる記録がありません：写した DB に、字幕と要約のある完了済みの記録が無いか、"
+                             "その動画がすべて待ち・やり直し待ちに残っています")
+        origin = f"http://{host}:{args.port}"
+        app = create_app(store, secrets.token_urlsafe(32), 155.0, status_page_origin=origin,
+                         lifespan=cleanup_lifespan(work_dir))
+        # 止めるときは、本番と同じ仕組みで、開いている知らせを先に閉じる（開いたままだと uvicorn が止まらない）
+        config = uvicorn.Config(app, host=host, port=args.port, log_level="warning", access_log=False,
+                                server_header=False, timeout_graceful_shutdown=5)
+        server = _WorkerServer(config, app.state.shutting_down)
+        threading.Thread(target=simulate, args=(store, samples, args.first), daemon=True).start()
+        print(f"デモ: {origin}/ （複製した DB: {work_db}。見本の候補: {len(samples)}本。切り離した待ち: {detached}本。"
+              "止めるには Ctrl+C）", flush=True)
+        server.run()
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
