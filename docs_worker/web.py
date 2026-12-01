@@ -81,13 +81,13 @@ try {
 
   const pageMark = () => main().dataset.mark || "";
   let es = null, sseOk = false, synced = false, decided = false, lastMark = "", sseWait = 5, sseTimer = 0, watchdog = 0;
-  let loading = false, again = false, pageWait = 5, pageTimer = 0, staleTimer = 0;
+  let loading = false, again = false, pageWait = 5, pageTimer = 0, staleTimer = 0, busy = false;
   // 「自動更新」と出すのは、知らせが届いていて、画面が届いた中でいちばん新しい目印に追いついているときだけ。
   // 開いた直後、最初の知らせが届く（か、つながらないと分かる）までは、札を出さない（場所だけ取っておく）
   const show = () => {
     const on = sseOk && synced, badge = document.getElementById("live"), text = document.getElementById("live-text");
-    if (badge) badge.className = "live " + (!decided ? "wait" : on ? "on" : "off");
-    if (text) text.textContent = on || !decided ? "自動更新" : "再接続中";
+    if (badge) badge.className = "live " + (!decided ? "wait" : busy ? "busy" : on ? "on" : "off");
+    if (text) text.textContent = !decided ? "自動更新" : busy ? "更新中…" : on ? "自動更新" : "再接続中";
   };
   setTimeout(guard(() => { if (!decided) { decided = true; show(); } }), 5000);  // 5秒たっても届かなければ「再接続中」
 
@@ -111,8 +111,9 @@ try {
   // 新しい <main> に置き換える。スクロールの位置と、自分で選んだ日を戻す。
   // 一度も選んでいなければ新しい画面の今日に従い、選んだ日が新しい画面に無ければ（月が変わった）忘れて今日に従う
   const swap = next => {
-    const y = window.scrollY, date = pickedDate;
+    const y = window.scrollY, date = pickedDate, focused = document.activeElement && document.activeElement.id === "live";
     main().replaceWith(document.adoptNode(next));
+    if (focused && document.getElementById("live")) document.getElementById("live").focus({preventScroll: true});
     skew = Math.min(skew, skewOf(main()));
     if (date) {
       let found = false;
@@ -188,6 +189,16 @@ try {
     connect();
     if (pageTimer) refresh();
   }));
+  // 札を押したら、待ちの間隔を飛ばして今すぐ読み直す（知らせが切れていれば、つなぎ直しもする）。
+  // 押したことが分かるように、0.5秒は「更新中…」と出す。そのあとは、いつもの条件で「自動更新」か「再接続中」に戻る
+  const manual = () => {
+    if (busy || !decided) return;
+    busy = true; sseWait = 5; pageWait = 5;
+    show();
+    if (!sseOk) connect();
+    Promise.all([refresh(), new Promise(done => setTimeout(done, 500))]).then(guard(() => { busy = false; show(); }));
+  };
+  document.addEventListener("click", guard(e => { if (e.target && e.target.closest && e.target.closest("#live")) manual(); }));
   connect();
 } catch (e) { fallback(); }
 })();"""
@@ -644,8 +655,14 @@ ul.list li.day{background:none;border:0;padding:12px 2px 2px;margin:0;color:var(
 .pos{color:var(--muted);font-size:.95rem}
 .pills{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .live{font-size:.8rem;color:var(--muted);white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
-.live i{width:7px;height:7px;border-radius:50%;background:var(--ok);display:inline-block}
+button.live{-webkit-appearance:none;appearance:none;background:none;border:0;font-family:inherit;line-height:inherit;min-height:44px;margin:-10px -8px -10px -4px;padding:0 8px;border-radius:10px;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;transition:opacity .15s,transform .15s}
+button.live:active{opacity:.55;transform:scale(.96)}
+button.live:focus-visible{outline:2px solid var(--accent);outline-offset:-6px}
+@media (hover:hover){button.live:hover{color:var(--fg)}}
+.live i{width:7px;height:7px;border-radius:50%;background:var(--ok);display:inline-block;box-sizing:border-box}
 .live.wait{visibility:hidden}
+.live.busy i{background:none;border:1.5px solid currentColor;border-top-color:transparent;animation:spin .7s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
 .live.on i{animation:beat 2s ease-out infinite}
 .live.off{color:var(--warn)}
 .live.off i{background:var(--warn)}
@@ -667,7 +684,7 @@ ul.list li.day{background:none;border:0;padding:12px 2px 2px;margin:0;color:var(
 .elapsed{font-variant-numeric:tabular-nums}
 .pending-title{color:var(--muted);font-weight:600}
 .progress .total{margin-top:8px;color:var(--muted);font-size:.9rem}
-@media (prefers-reduced-motion:reduce){.live.on i,.seg.now .track::after{animation:none;transform:none}}
+@media (prefers-reduced-motion:reduce){.live.on i,.live.busy i,.seg.now .track::after{animation:none;transform:none}}
 """
 
 
@@ -802,8 +819,9 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
     if live:
         # 自動更新は script が行う。JavaScript が無効のときだけ、60秒ごとに / を読み直す
         refresh = '<noscript><meta http-equiv="refresh" content="60;url=/"></noscript>' if first_page else ""
-        refresh_note = "変化があればすぐ画面が変わります。" if first_page else ""
-        badge = ('<span id="live" class="live wait"><i></i><span id="live-text">自動更新</span></span>'
+        refresh_note = "変化があればすぐ画面が変わります。「自動更新」を押すと、今すぐ読み直します。" if first_page else ""
+        badge = ('<button type="button" id="live" class="live wait" title="今すぐ読み直す"><i></i>'
+                 '<span id="live-text">自動更新</span></button>'
                  if first_page else "")
         pills = f'<span class="pills">{pill}{badge}</span>'
         # 画面の入れ替えで <main> ごと新しくなるので、時刻と目印は <main> に付ける。目印は1ページ目だけ

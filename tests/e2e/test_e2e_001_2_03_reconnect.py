@@ -55,6 +55,20 @@ def test_e2e_03_reconnects_without_breaking_the_screen():
         browser.wait_for(BADGE_ON, 10, "題名の横が「自動更新」")
         browser.js("(window.__e2eKeep = 1)")
 
+        # --- 札を押す（「自動更新」のとき）：今すぐ画面を読み直す。押した直後は「更新中…」、終わったら「自動更新」に戻る ---
+        assert browser.js('document.getElementById("live").tagName') == "BUTTON"
+        browser.js('(window.__sawBusy = false, window.__watch = setInterval(() => {'
+                   ' if (document.getElementById("live").className === "live busy" &&'
+                   ' document.getElementById("live-text").textContent === "更新中…") window.__sawBusy = true; }, 20), true)')
+        page_before = server.faults.page_requests
+        browser.js('(document.getElementById("live").click(), document.getElementById("live").click(), true)')  # 続けて2回押しても1回
+        _wait(lambda: server.faults.page_requests == page_before + 1, 3, "押したら画面を読みに来る")
+        measured["札を押してから「自動更新」に戻るまで"] = browser.wait_for(BADGE_ON, 3, "読み終わったら「自動更新」")
+        assert browser.js("window.__sawBusy") is True, "押した直後に「更新中…」が出ませんでした"
+        time.sleep(1)
+        assert server.faults.page_requests == page_before + 1 and browser.js("window.__e2eKeep") == 1
+        browser.js("(clearInterval(window.__watch), true)")
+
         # --- サーバーを止める：10秒以内に「再接続中」。最後の表示が残り、エラー画面にならない ---
         server.stop()
         measured["サーバーを止めてから「再接続中」まで"] = browser.wait_for(BADGE_OFF, 10, "再接続中")
@@ -93,6 +107,22 @@ def test_e2e_03_reconnects_without_breaking_the_screen():
         assert browser.js(BADGE_OFF) is True  # 枠が空いても、次のつなぎ直しまでは「再接続中」のまま
         browser.js('document.dispatchEvent(new Event("visibilitychange"))')
         measured["visibilitychange から「自動更新」まで"] = browser.wait_for(BADGE_ON, 4, "すぐつなぎ直して「自動更新」")
+        assert server.faults.requests_by_path.get(EVENTS, 0) == events_before + 4
+
+        # --- 札を押す（「再接続中」のとき）：待ちの間隔を飛ばして、すぐつなぎ直す ---
+        browser.goto("about:blank")
+        _wait(lambda: server.slots_active == 0, 5, "ブラウザの知らせの枠が戻る")
+        streams = _open_streams(server.origin, 10)
+        events_before = server.faults.requests_by_path.get(EVENTS, 0)
+        browser.goto(f"{server.origin}/")
+        browser.wait_for(BADGE_OFF, 10, "枠がいっぱいの間は「再接続中」")
+        _wait(lambda: server.faults.requests_by_path.get(EVENTS, 0) >= events_before + 3, 25, "3回断られる")
+        for stream in streams:
+            stream.close()
+        _wait(lambda: server.slots_active == 0, 5, "枠が空く")
+        assert browser.js(BADGE_OFF) is True
+        browser.js('(document.getElementById("live").click(), true)')
+        measured["「再接続中」の札を押してから「自動更新」まで"] = browser.wait_for(BADGE_ON, 4, "押したらすぐ戻る")
         assert server.faults.requests_by_path.get(EVENTS, 0) == events_before + 4
 
         # --- 枠がいっぱいのまま待っても、間隔をあけたつなぎ直しで戻る（合図なし） ---
