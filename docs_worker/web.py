@@ -1,17 +1,24 @@
 """web：受付 API・状態 API・状態ページ（設計書001 §6-2・§6-3）。業務規則は持たず、JobStore を呼ぶだけ。"""
 
+import base64
+import contextlib
+import hashlib
 import hmac
 import html
 import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
+import anyio
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from starlette.datastructures import MutableHeaders
+from starlette.responses import Response
 
 from docs_worker.job_store import Job, JobStore
 from docs_worker.models import reason_label
@@ -22,13 +29,40 @@ logger = logging.getLogger(__name__)
 MAX_BODY_BYTES = 1024 * 1024
 _JST = timezone(timedelta(hours=9))
 
+# 状態ページの CSP のもと（自動更新なしのとき、これがそのままヘッダになる）
+_BASE_CSP = ("default-src 'none'; style-src 'unsafe-inline'; img-src https://i.ytimg.com; "
+             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
 SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src https://i.ytimg.com; "
-                               "base-uri 'none'; "
-                               "form-action 'none'; frame-ancestors 'none'",
+    "Content-Security-Policy": _BASE_CSP,
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
 }
+
+# 状態ページの自動更新（設計書001-2 §6-2）
+STATUS_EVENTS_PATH = "/api/v1/status/events"   # 知らせの入口
+STATUS_PAGE_PATH = "/api/v1/status/page"       # 画面の入れ替え用の入口
+MAX_STATUS_STREAMS = 10                        # 知らせの同時接続の上限。超えたら 503
+STATUS_EVENT_POLL_SECONDS = 2.0                # 目印を作り直す間隔（相手が切れたかの確かめも同じ間隔）
+STATUS_EVENT_KEEPALIVE_SECONDS = 20.0          # 変化が無くても目印を送る間隔（生存確認）
+
+# 状態ページに埋める script（定数1つ。外のファイルにしない。CSP の script-src は、この中身のハッシュだけを許す）
+# TODO(step 3): 自動更新の中身を書く（毎秒の経過時間・EventSource・画面の入れ替え・再接続）。
+# ここは枠だけ。中身は </script> を含めないこと。変えると CSP のハッシュも自動で変わる
+STATUS_PAGE_SCRIPT = "/* 状態ページの自動更新（設計書001-2 §6-2「埋める script」）。step 3 で実装する */"
+
+
+def script_hash(script: str) -> str:
+    """CSP の script-src に書くハッシュ。<script> の中の文字そのもの（前後の空白も含む）から作る。"""
+    return "'sha256-" + base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii") + "'"
+
+
+def build_csp(status_page_origin: str = "") -> str:
+    """状態ページの CSP。origin があるときだけ、埋めた script のハッシュと、通信してよい2つの道（その道ちょうどだけ）を足す。"""
+    if not status_page_origin:
+        return _BASE_CSP
+    return (f"{_BASE_CSP}; script-src {script_hash(STATUS_PAGE_SCRIPT)}; "
+            f"connect-src {status_page_origin}{STATUS_EVENTS_PATH} {status_page_origin}{STATUS_PAGE_PATH}")
 
 REJECT_REASON_NOT_YOUTUBE = "YouTube の動画 URL ではありません"
 
@@ -114,19 +148,122 @@ def _intake_message(single: bool, accepted: int, merged: int, rejected: int, que
     return message + f"（待ち {queued}本）"
 
 
+class _SecurityHeadersMiddleware:
+    """すべての応答に守りのヘッダを付ける（純粋な ASGI のミドルウェア）。
+
+    BaseHTTPMiddleware は使わない：終わらない応答（知らせ）の途中の切断や取り消しを、内側の呼び出しへ素直に伝えないため。"""
+
+    def __init__(self, app, headers: dict[str, str]):
+        self.app = app
+        self._headers = headers
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                message.setdefault("headers", [])
+                headers = MutableHeaders(scope=message)
+                for name, value in self._headers.items():
+                    headers[name] = value
+                headers.setdefault("Cache-Control", "no-store")
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+class _StatusSlots:
+    """知らせの同時接続の枠。イベントループの上だけで増減する（await をまたがないので、ロックは要らない）。"""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.active = 0
+
+    def acquire(self) -> bool:
+        if self.active >= self.limit:
+            return False
+        self.active += 1
+        return True
+
+    def release(self) -> None:
+        self.active = max(0, self.active - 1)
+
+
+def _mark_event(mark: str) -> bytes:
+    return f"event: mark\ndata: {mark}\n\n".encode("ascii")
+
+
+class _StatusEventStream(Response):
+    """知らせ（Server-Sent Events）。載せるのは目印だけ（題名・費用・件数は載せない）。
+
+    枠の取得と返却は、応答全体（ASGI の呼び出し全体）を囲む try/finally で行う。本文を流す関数の finally には頼らない：
+    Starlette 0.46.2 では、応答が本文の生成関数に入る前に終わる場合があり、そのときは生成関数の finally が動かない
+    （設計書001-2 §6-2「枠の戻し方」）。相手が切れたかは、送る側の失敗ではなく、確かめの間隔ごとに自分で確かめる
+    （uvicorn は切断のあとの send を黙って捨てるため）。"""
+
+    def __init__(self, slots: _StatusSlots, read_mark: Callable[[], str]):
+        super().__init__()
+        self._slots = slots
+        self._read_mark = read_mark  # 目印を読む（別スレッドで動かす同期の関数）
+
+    async def __call__(self, scope, receive, send) -> None:
+        if not self._slots.acquire():
+            await _error(503, f"知らせの接続が上限（{self._slots.limit}本）です。あとでつなぎ直してください")(
+                scope, receive, send)
+            return
+        try:
+            await self._serve(scope, receive, send)
+        finally:
+            self._slots.release()
+
+    async def _serve(self, scope, receive, send) -> None:
+        request = Request(scope, receive)
+        if await request.is_disconnected():
+            return
+        try:
+            mark = await run_in_threadpool(self._read_mark)
+        except Exception:
+            logger.warning("知らせの最初の目印を作れませんでした", exc_info=True)
+            await _error(503, "いまは状態を読めません。あとでつなぎ直してください")(scope, receive, send)
+            return
+        await send({"type": "http.response.start", "status": 200, "headers": [
+            (b"content-type", b"text/event-stream; charset=utf-8"),
+            (b"cache-control", b"no-store"),
+            (b"x-accel-buffering", b"no"),  # 途中の中継にためさせない合図
+        ]})
+        await send({"type": "http.response.body", "body": _mark_event(mark), "more_body": True})
+        last_mark, last_sent = mark, time.monotonic()
+        while True:
+            await anyio.sleep(STATUS_EVENT_POLL_SECONDS)
+            if await request.is_disconnected():
+                break
+            try:
+                mark = await run_in_threadpool(self._read_mark)
+            except Exception:
+                logger.warning("知らせの目印を読めませんでした。次の確かめで読み直します", exc_info=True)
+                continue
+            now = time.monotonic()
+            if mark != last_mark or now - last_sent >= STATUS_EVENT_KEEPALIVE_SECONDS:
+                await send({"type": "http.response.body", "body": _mark_event(mark), "more_body": True})
+                last_mark, last_sent = mark, now
+        with contextlib.suppress(OSError, RuntimeError):
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
 def create_app(store: JobStore, intake_api_key: str, jpy_per_usd: float,
-               clock: Callable[[], datetime] | None = None) -> FastAPI:
+               clock: Callable[[], datetime] | None = None, status_page_origin: str = "",
+               lifespan=None) -> FastAPI:
+    """status_page_origin が空なら、今までどおり（JavaScript なし・60秒ごとの読み直し・知らせの入口は無い）。
+    lifespan は、アプリの終了処理（worker を止めるときに処理ループを止める。main.py）を渡すために使う。"""
     clock = clock or (lambda: datetime.now(timezone.utc))
     expected_key = intake_api_key.encode("utf-8")
-    app = FastAPI(title="YouTube Docs Worker", docs_url=None, redoc_url=None, openapi_url=None)
-
-    @app.middleware("http")
-    async def _security_headers(request: Request, call_next):
-        response = await call_next(request)
-        for name, value in SECURITY_HEADERS.items():
-            response.headers[name] = value
-        response.headers.setdefault("Cache-Control", "no-store")
-        return response
+    live = bool(status_page_origin)
+    app = FastAPI(title="YouTube Docs Worker", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.status_event_slots = _StatusSlots(MAX_STATUS_STREAMS)
+    app.add_middleware(_SecurityHeadersMiddleware,
+                       headers={**SECURITY_HEADERS, "Content-Security-Policy": build_csp(status_page_origin)})
 
     @app.post("/api/v1/jobs")
     async def post_jobs(request: Request):
@@ -181,7 +318,19 @@ def create_app(store: JobStore, intake_api_key: str, jpy_per_usd: float,
 
     @app.get("/", response_class=HTMLResponse)
     def status_page(page: str = "1"):
-        return HTMLResponse(render_status_page(store, jpy_per_usd, clock(), _page_number(page)))
+        return HTMLResponse(render_status_page(store, jpy_per_usd, clock(), _page_number(page), live=live))
+
+    if live:
+        @app.get(STATUS_PAGE_PATH, response_class=HTMLResponse)
+        def status_page_for_swap():
+            """script が画面を入れ替えるために読む。`GET /` の1ページ目と同じ HTML（同じ描画の関数）を返す。
+            `GET /` を script から読ませないのは、CSP の connect-src で道を `/` にすると、末尾が `/` の道は
+            「その下の全部」に合ってしまい、`/healthz` などほかの道も読めるようになるため。"""
+            return HTMLResponse(render_status_page(store, jpy_per_usd, clock(), 1, live=True))
+
+        @app.get(STATUS_EVENTS_PATH)
+        async def status_events():
+            return _StatusEventStream(app.state.status_event_slots, lambda: store.change_mark(clock()))
 
     return app
 
@@ -366,7 +515,9 @@ def _pager(page: int, page_count: int) -> str:
     return f'<nav class="pager">{newer}<span class="pos">{page} / {page_count} ページ</span>{older}</nav>'
 
 
-def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page: int = 1) -> str:
+def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page: int = 1, live: bool = False) -> str:
+    """状態ページの HTML。live なら（自動更新あり）、埋める script を `</main>` のあとに1つ置く。
+    TODO(step 3): live のときの `<main>` の data-now・data-mark、<noscript> の読み直し、処理中のカードの下の段、題名の横の札。"""
     snap = store.status_snapshot(now, page)
     pause = snap.pause
     if pause.paused:
@@ -416,6 +567,7 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
     # 自動の読み直しは1ページ目だけ（古いページを見ている途中で画面が戻らないように）
     refresh = '<meta http-equiv="refresh" content="60">' if snap.page == 1 else ""
     refresh_note = "60秒ごとに自動で読み直します。" if snap.page == 1 else ""
+    script = f"<script>{STATUS_PAGE_SCRIPT}</script>" if live else ""
 
     return f"""<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8">
@@ -444,4 +596,4 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
 <h2>失敗で確定</h2>
 <ul class="list">{failed}</ul>
 <p class="meta">{refresh_note}表示 {_e(_when(now))}（日本時間）</p>
-</main></body></html>"""
+</main>{script}</body></html>"""

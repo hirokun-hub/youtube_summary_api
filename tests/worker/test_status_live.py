@@ -1,0 +1,801 @@
+"""設計書001-2 step 1・2: 今の状態の目印・処理中の1本の段階（JobStore）と、知らせの入口・CSP・設定・止め方（web・settings・main）。
+
+step 3 以降（ページの表示・埋める script・e2e）は別のテストファイルで確かめる。
+"""
+
+import asyncio
+import base64
+import hashlib
+import re
+import sqlite3
+import threading
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from docs_worker import main as worker_main
+from docs_worker import web
+from docs_worker.job_store import DocKind, JobStatus, JobStore, ProcessingProgress, Stage
+from docs_worker.models import CaptionResult, SummaryOutcome
+from docs_worker.settings import SECRET_NAMES, SettingsError, load_settings
+from docs_worker.web import create_app
+from tests.worker.test_job_runner import (
+    OK_CAPTION,
+    FakeCaption,
+    FakeDrive,
+    FakeSummarizer,
+    Harness,
+)
+
+T0 = datetime(2026, 11, 28, 3, 0, 0, tzinfo=timezone.utc)  # 日本時間 11/28 12:00
+KEY = "k" * 40
+ORIGIN = "https://endoke-pc.tailee48cd.ts.net:8445"
+V1 = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+HEX16 = re.compile(r"[0-9a-f]{16}")
+
+
+def at(seconds: float) -> datetime:
+    return T0 + timedelta(seconds=seconds)
+
+
+def vid(n: int) -> str:
+    return f"video{n:06d}"  # 11文字
+
+
+def add(store, *ns, now=T0):
+    return store.add_videos([(vid(n), f"https://youtu.be/{vid(n)}") for n in ns], now)
+
+
+@pytest.fixture
+def store(tmp_path):
+    return JobStore(tmp_path / "worker.db")
+
+
+# =====================================================================
+# step 1：今の状態の目印（設計書 §5-1）
+# =====================================================================
+
+def test_mark_is_16_hex_and_stable_without_writes(store):
+    mark = store.change_mark(T0)
+    assert HEX16.fullmatch(mark)
+    assert store.change_mark(T0) == mark
+    assert store.change_mark(T0 + timedelta(minutes=5)) == mark  # 同じ日の中で時刻が進んでも変わらない
+    assert store.status_snapshot(T0).change_mark == mark  # 知らせの側と表示の側で同じ作り方
+
+
+def _processing_job(store):
+    """1本を処理中にして job_id を返す。"""
+    (job_id,) = [a["job_id"] for a in add(store, 1).accepted]
+    assert store.claim_next(at(5)).job_id == job_id
+    return job_id
+
+
+def test_mark_changes_on_every_kind_of_write(store):
+    marks = [store.change_mark(T0)]
+
+    def changed(label):
+        mark = store.change_mark(T0)
+        assert mark != marks[-1], label
+        assert HEX16.fullmatch(mark)
+        marks.append(mark)
+
+    (job_id,) = [a["job_id"] for a in add(store, 1).accepted]
+    changed("受付")
+    store.claim_next(at(5))
+    changed("処理中にした")
+    store.save_caption(job_id, {"title": "t", "channel_name": "c"}, at(10))
+    changed("字幕の保存")
+    store.record_summary_attempt_cost(job_id, {"cost_usd": 0.01}, at(11))
+    changed("費用の記録")
+    store.save_summary(job_id, {"summary_markdown": "x"}, {"cost_usd": 0.02, "seconds": 3}, at(20))
+    changed("要約の保存")
+    store.mark_document_creation_started(job_id, DocKind.SUMMARY, at(21))
+    changed("文書の作成開始")
+    store.save_document_id(job_id, "DOC1", at(22))
+    changed("文書 ID の保存")
+    store.complete(job_id, {"cost_usd": 0.02}, at(23))
+    changed("完了")
+
+    (job2,) = [a["job_id"] for a in add(store, 2, now=at(30)).accepted]
+    changed("受付（2本目）")
+    store.claim_next(at(31))
+    changed("処理中にした（2本目）")
+    store.record_failure(job2, Stage.CAPTION, {"error_code": "X"}, at(32))
+    changed("失敗1回（やり直し待ち）")
+    store.claim_next(at(100))
+    changed("もう一度処理中にした")
+    store.record_failure(job2, Stage.CAPTION, {"error_code": "X"}, at(101))
+    changed("失敗2回（失敗文書へ）")
+    store.record_failure(job2, Stage.CREATE, {"error_code": "NO_DOC"}, at(102))
+    store.record_failure(job2, Stage.CREATE, {"error_code": "NO_DOC"}, at(103))
+    changed("失敗で確定")
+    store.pause("OpenAI の残高・利用上限切れ", at(110))
+    changed("一時停止")
+    store.resume()
+    changed("再開")
+
+
+def test_mark_changes_at_japan_midnight_only(store):
+    before = datetime(2026, 11, 28, 14, 59, tzinfo=timezone.utc)  # 11/28 23:59 JST
+    after = datetime(2026, 11, 28, 15, 0, tzinfo=timezone.utc)    # 11/29 0:00 JST
+    assert store.change_mark(before) != store.change_mark(after)
+    assert store.change_mark(after) == store.change_mark(after + timedelta(hours=23))  # 同じ日の中では同じ
+    assert store.status_snapshot(after).change_mark == store.change_mark(after)
+
+
+def test_mark_changes_when_intake_overtakes_a_completion(store):
+    """設計書レビューの指摘1：完了の時刻を先に取ったあとに別の動画の受付が入り、古い時刻で完了を保存しても、目印は変わる。"""
+    (job1,) = [a["job_id"] for a in add(store, 1).accepted]
+    store.claim_next(at(1))
+    completion_time = at(10)  # worker は完了の時刻を先に取る
+    add(store, 2, now=at(20))  # その間に受付が入る（受付のほうが新しい時刻を持つ）
+    after_intake = store.change_mark(at(20))
+    store.complete(job1, {"cost_usd": 0.0}, completion_time)  # 古い時刻で完了を保存する
+    assert store.change_mark(at(20)) != after_intake
+
+
+def test_mark_serial_rolls_back_with_the_transaction(store):
+    before = store.change_mark(T0)
+    with pytest.raises(RuntimeError):
+        with store._tx() as conn:
+            conn.execute("INSERT INTO worker_state (key, value) VALUES ('probe', '1')")
+            raise RuntimeError("途中で失敗")
+    assert store.change_mark(T0) == before  # 書き込みも通し番号も巻き戻る
+    with store._tx() as conn:
+        conn.execute("INSERT INTO worker_state (key, value) VALUES ('probe', '1')")
+    assert store.change_mark(T0) != before
+
+
+def test_mark_does_not_change_when_a_write_transaction_changes_nothing(store):
+    before = store.change_mark(T0)
+    assert store.claim_next(at(1)) is None  # 何も取り出さない書き込みの入り口
+    assert store.requeue_interrupted(at(2)) == 0
+    assert store.change_mark(T0) == before
+
+
+def test_mark_survives_reopen_and_differs_between_databases(tmp_path):
+    first = JobStore(tmp_path / "a.db")
+    add(first, 1)
+    mark = first.change_mark(T0)
+    assert JobStore(tmp_path / "a.db").change_mark(T0) == mark  # 開き直しても同じ
+    other = JobStore(tmp_path / "b.db")
+    add(other, 1)
+    assert other.change_mark(T0) != mark  # 通し番号が同じでも、別の DB は別の目印（推測できない形）
+
+
+def test_snapshot_mark_points_at_the_same_moment_as_the_display_data(store):
+    """表示のデータを読んだあと・目印を作る前に別の保存が割り込んでも、目印は表示と同じ時点を指す。"""
+    add(store, 1)
+    store.claim_next(at(5))
+    mark_before = store.change_mark(T0)
+    original = store._connect
+
+    class CutIn:
+        def __init__(self, conn):
+            self.conn, self.done = conn, False
+
+        def execute(self, sql, *args):
+            if not self.done and "ORDER BY last_attempt_at DESC" in sql:
+                self.done = True  # 処理中の1本を読んだあと、目印を作る前に、別の接続が1本受け付ける
+                JobStore(store._db_path).add_videos([(vid(9), f"https://youtu.be/{vid(9)}")], at(6))
+            return self.conn.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+    store._connect = lambda: CutIn(original())
+    try:
+        snap = store.status_snapshot(T0)
+    finally:
+        store._connect = original
+    assert snap.queued_count == 0  # 割り込んだ1本は表示に入っていない
+    assert snap.change_mark == mark_before  # 目印も、割り込む前の時点
+    assert store.change_mark(T0) != mark_before  # 次に読めば新しい側
+
+
+# =====================================================================
+# step 1：処理中の1本の段階（設計書 §5-2）
+# =====================================================================
+
+def test_progress_is_none_without_processing(store):
+    add(store, 1)
+    assert store.status_snapshot(T0).processing_progress is None
+
+
+def test_progress_follows_caption_summary_document(store):
+    job_id = _processing_job(store)  # 5秒に処理中
+    p = store.status_snapshot(at(6)).processing_progress
+    assert isinstance(p, ProcessingProgress)
+    assert (p.stage, p.stage_started_at, p.started_at) == ("caption", at(5), at(5))
+    assert (p.caption_result, p.summary_result) == (None, None)
+
+    store.save_caption(job_id, {"title": "題名", "channel_name": "ch"}, at(30))
+    p = store.status_snapshot(at(31)).processing_progress
+    assert (p.stage, p.stage_started_at, p.started_at) == ("summary", at(30), at(5))
+    assert (p.caption_result, p.summary_result) == ("done", None)
+
+    store.save_summary(job_id, {"summary_markdown": "x"}, {"cost_usd": 0.02, "seconds": 3}, at(100))
+    p = store.status_snapshot(at(101)).processing_progress
+    assert (p.stage, p.stage_started_at, p.started_at) == ("document", at(100), at(5))
+    assert (p.caption_result, p.summary_result) == ("done", "done")
+
+
+def test_progress_is_immutable(store):
+    _processing_job(store)
+    p = store.status_snapshot(at(6)).processing_progress
+    with pytest.raises(Exception):
+        p.stage = "summary"
+
+
+def test_progress_summary_start_after_retry_is_the_time_it_became_processing(store):
+    """やり直し（字幕が前からある1本をもう一度処理中にした）では、要約の開始が処理中にした時刻になる。"""
+    job_id = _processing_job(store)
+    store.save_caption(job_id, {"title": "題名"}, at(30))
+    assert store.record_failure(job_id, Stage.SUMMARY, {"error_code": "X"}, at(40)) == "retry"
+    assert store.claim_next(at(200)).job_id == job_id
+    p = store.status_snapshot(at(201)).processing_progress
+    assert (p.stage, p.stage_started_at, p.started_at) == ("summary", at(200), at(200))
+    assert p.caption_result == "done"
+
+
+def test_progress_summary_start_is_kept_when_a_cost_is_recorded_during_summary(store):
+    """§5-2 の前提：要約の段階の間に費用を記録しても、要約の開始時刻（updated_at）は変わらない。"""
+    job_id = _processing_job(store)
+    store.save_caption(job_id, {"title": "題名"}, at(30))
+    store.record_summary_attempt_cost(job_id, {"cost_usd": 0.01}, at(50))
+    p = store.status_snapshot(at(60)).processing_progress
+    assert (p.stage, p.stage_started_at) == ("summary", at(30))
+
+
+def test_progress_title_comes_from_failure_metadata_even_when_caption_failed(store):
+    """題名の有無は段階と別に決まる。字幕が失敗しても、失敗のときの動画情報に題名があれば出る。"""
+    job_id = _processing_job(store)
+    assert store.status_snapshot(at(6)).processing.title is None
+    store.record_failure(job_id, Stage.CAPTION, {"error_code": "X", "metadata": {"title": "失敗でも分かった題名"}}, at(10))
+    store.claim_next(at(100))
+    snap = store.status_snapshot(at(101))
+    assert snap.processing.title == "失敗でも分かった題名"
+    assert snap.processing_progress.stage == "caption"
+
+
+class _SnapDrive(FakeDrive):
+    """文書を作る瞬間（失敗文書の作成中）の状態ページの読み取りを残す偽の Google。"""
+
+    def __init__(self):
+        super().__init__()
+        self.harness = None
+        self.seen = []
+
+    def create_document(self, draft, job_id):
+        snap = self.harness.store.status_snapshot(self.harness.clock_now)
+        self.seen.append(snap)
+        return super().create_document(draft, job_id)
+
+
+def test_progress_while_making_caption_failed_document(tmp_path):
+    """字幕が2回失敗して失敗文書を作っている間は、字幕・要約は空のままでも段階は「文書」。"""
+    drive = _SnapDrive()
+    failed = CaptionResult(CaptionResult.FAILED, payload={"title": "字幕なし動画", "channel_name": "ch"},
+                           error_code="TRANSCRIPT_DISABLED")
+
+    class SlowCaption(FakeCaption):
+        def fetch(self, video_id):
+            result = super().fetch(video_id)
+            if len(self.calls) == 2:
+                h.clock_now = h.clock_now + timedelta(seconds=9)  # 2回目の失敗の応答に9秒かかった
+            return result
+
+    h = Harness(tmp_path, caption=SlowCaption(failed, failed), drive=drive)
+    drive.harness = h
+    (job_id,) = h.add("aaaaaaaaaaa")
+    h.run(0)
+    h.run(61)
+    (snap,) = drive.seen
+    p = snap.processing_progress
+    assert h.job(job_id).doc_kind == DocKind.CAPTION_FAILED
+    assert p.stage == "document"
+    assert (p.caption_result, p.summary_result) == ("failed", "skipped")
+    # 失敗文書を作ると決まった時刻（応答のあとの 61+9 秒）と、処理中にした時刻（61 秒）の遅い方
+    assert p.stage_started_at == at(70) and p.started_at == at(61)
+    assert snap.processing.title == "字幕なし動画"  # 字幕が失敗しても題名が分かる
+
+
+def test_progress_while_making_summary_failed_document(tmp_path):
+    drive = _SnapDrive()
+    failed = SummaryOutcome(SummaryOutcome.FAILED, error_code="OPENAI_400")
+    h = Harness(tmp_path, summarizer=FakeSummarizer(failed, failed), drive=drive)
+    drive.harness = h
+    h.add("aaaaaaaaaaa")
+    h.run(0)
+    h.run(61)
+    (snap,) = drive.seen
+    p = snap.processing_progress
+    assert p.stage == "document"
+    assert (p.caption_result, p.summary_result) == ("done", "failed")
+    assert p.stage_started_at == at(61) and p.started_at == at(61)
+    assert snap.processing.title == "動画タイトル"
+
+
+def test_progress_normal_document_stage_through_the_runner(tmp_path):
+    drive = _SnapDrive()
+    h = Harness(tmp_path, drive=drive)
+    drive.harness = h
+    h.add("aaaaaaaaaaa")
+    h.run(0)
+    (snap,) = drive.seen
+    p = snap.processing_progress
+    assert (p.stage, p.caption_result, p.summary_result) == ("document", "done", "done")
+
+
+# =====================================================================
+# step 2：設定 STATUS_PAGE_ORIGIN（設計書 §6-2 settings）
+# =====================================================================
+
+def _secrets(tmp_path):
+    for name in SECRET_NAMES:
+        (tmp_path / name).write_text("x" * 40, encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.parametrize("value", [
+    "https://endoke-pc.tailee48cd.ts.net:8445",
+    "http://100.101.102.103:8460",
+    "http://127.0.0.1:8460",
+    "https://example.ts.net",
+])
+def test_settings_accepts_status_page_origin(tmp_path, value):
+    s = load_settings(env={"STATUS_PAGE_ORIGIN": value}, secrets_dir=_secrets(tmp_path))
+    assert s.status_page_origin == value
+
+
+@pytest.mark.parametrize("value", ["", None])
+def test_settings_status_page_origin_empty_means_off(tmp_path, value):
+    env = {} if value is None else {"STATUS_PAGE_ORIGIN": value}
+    assert load_settings(env=env, secrets_dir=_secrets(tmp_path)).status_page_origin == ""
+
+
+@pytest.mark.parametrize("value", [
+    "https://example.ts.net:8445/", "https://example.ts.net/path", "https://example.ts.net:8445?x=1",
+    "https://*.ts.net", "https://example.ts.net;", "https://example'.ts.net", "https://example.ts.net :8445",
+    "https://example.ts.net 'unsafe-inline'", "ftp://example.ts.net", "example.ts.net:8445", "https://",
+    "https://example.ts.net:", "https://example.ts.net:99999999", "https://exa mple.ts.net", "https://example.ts.net\n",
+    "https://user@example.ts.net", "javascript:alert(1)",
+])
+def test_settings_rejects_malformed_status_page_origin(tmp_path, value):
+    with pytest.raises(SettingsError) as error:
+        load_settings(env={"STATUS_PAGE_ORIGIN": value}, secrets_dir=_secrets(tmp_path))
+    assert "STATUS_PAGE_ORIGIN" in str(error.value)
+
+
+# =====================================================================
+# step 2：CSP・知らせの入口・画面の入れ替え用の入口（設計書 §6-2 web・§6-3）
+# =====================================================================
+
+OLD_CSP = ("default-src 'none'; style-src 'unsafe-inline'; img-src https://i.ytimg.com; "
+           "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+def _app(store, origin=ORIGIN, clock=None):
+    return create_app(store, KEY, 155.0, clock=clock or (lambda: T0), status_page_origin=origin)
+
+
+def _csp(response) -> dict[str, list[str]]:
+    result = {}
+    for part in response.headers["content-security-policy"].split(";"):
+        tokens = part.split()
+        if tokens:
+            result[tokens[0]] = tokens[1:]
+    return result
+
+
+def _script_hash(html: str) -> str:
+    scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.S)
+    assert len(scripts) == 1, "ページに埋める script は1つだけ"
+    return "'sha256-" + base64.b64encode(hashlib.sha256(scripts[0].encode("utf-8")).digest()).decode() + "'"
+
+
+def test_csp_with_origin_allows_only_the_embedded_script_hash_and_two_paths(store):
+    client = TestClient(_app(store))
+    res = client.get("/")
+    csp = _csp(res)
+    assert csp["script-src"] == [_script_hash(res.text)]  # 埋めた script の中身のハッシュだけ
+    assert csp["connect-src"] == [f"{ORIGIN}/api/v1/status/events", f"{ORIGIN}/api/v1/status/page"]
+    assert not any(token.endswith("/") for token in csp["connect-src"])  # 末尾が / の道は「その下の全部」に合う
+    for name, expected in {"default-src": ["'none'"], "img-src": ["https://i.ytimg.com"], "base-uri": ["'none'"],
+                           "form-action": ["'none'"], "frame-ancestors": ["'none'"],
+                           "style-src": ["'unsafe-inline'"]}.items():
+        assert csp[name] == expected
+    assert "'unsafe-inline'" not in csp["script-src"] and "'unsafe-hashes'" not in csp["script-src"]
+
+
+def test_csp_hash_matches_every_status_page_and_the_swap_endpoint(store):
+    client = TestClient(_app(store))
+    for path in ("/", "/?page=2", "/api/v1/status/page"):
+        res = client.get(path)
+        assert res.status_code == 200
+        assert _csp(res)["script-src"] == [_script_hash(res.text)], path
+
+
+def test_csp_script_is_not_forged_by_a_title(store):
+    """題名に <script> を仕込んでも、埋めた script は1つだけで、エスケープされる（ハッシュに合わない script は動かない）。"""
+    (job_id,) = [a["job_id"] for a in add(store, 1).accepted]
+    store.claim_next(at(1))
+    store.save_caption(job_id, {"title": "<script>window.__pwned=1</script>", "channel_name": "c"}, at(2))
+    res = TestClient(_app(store)).get("/")
+    assert "<script>window.__pwned=1</script>" not in res.text
+    assert "&lt;script&gt;window.__pwned=1&lt;/script&gt;" in res.text
+    assert _csp(res)["script-src"] == [_script_hash(res.text)]
+
+
+def test_csp_without_origin_is_exactly_the_old_header(store):
+    client = TestClient(_app(store, origin=""))
+    res = client.get("/")
+    assert res.headers["content-security-policy"] == OLD_CSP
+    assert "script-src" not in OLD_CSP and "connect-src" not in OLD_CSP
+    assert "<script" not in res.text
+    assert 'http-equiv="refresh" content="60"' in res.text  # 今までどおり60秒ごとの読み直し
+
+
+def test_every_response_carries_the_same_security_headers(store):
+    client = TestClient(_app(store))
+    for res in (client.get("/"), client.get("/healthz"), client.post("/api/v1/jobs", json={"url": V1})):
+        assert res.headers["content-security-policy"].startswith("default-src 'none'")
+        assert res.headers["x-content-type-options"] == "nosniff"
+        assert res.headers["referrer-policy"] == "no-referrer"
+        assert res.headers["cache-control"] == "no-store"
+
+
+def test_page_endpoint_returns_the_same_html_and_headers_as_first_page(store):
+    add(store, 1)
+    client = TestClient(_app(store))
+    first, swap = client.get("/"), client.get("/api/v1/status/page")
+    assert swap.status_code == 200 and swap.headers["content-type"].startswith("text/html")
+    assert swap.text == first.text
+    for name in ("content-security-policy", "x-content-type-options", "referrer-policy", "cache-control"):
+        assert swap.headers[name] == first.headers[name]
+
+
+def test_page_endpoint_ignores_a_page_parameter(store):
+    client = TestClient(_app(store))
+    assert client.get("/api/v1/status/page?page=2").text == client.get("/api/v1/status/page").text
+
+
+def test_page_and_events_endpoints_are_404_without_origin(store):
+    client = TestClient(_app(store, origin=""))
+    assert client.get("/api/v1/status/page").status_code == 404
+    assert client.get("/api/v1/status/events").status_code == 404
+
+
+def test_status_endpoints_need_no_key(store):
+    app = _app(store)
+    client = TestClient(app)
+    assert client.get("/api/v1/status/page").status_code == 200  # 鍵なしで読める（状態ページと同じ）
+    app.state.status_event_slots.active = web.MAX_STATUS_STREAMS  # 満枠にして、終わる応答（503）で確かめる
+    assert client.get("/api/v1/status/events").status_code == 503  # 401 ではない
+
+
+def test_events_over_capacity_is_503_with_short_json(store):
+    app = _app(store)
+    app.state.status_event_slots.active = web.MAX_STATUS_STREAMS
+    res = TestClient(app).get("/api/v1/status/events")
+    assert res.status_code == 503
+    assert set(res.json()) == {"detail"}
+    assert res.headers["content-security-policy"].startswith("default-src 'none'")
+    assert app.state.status_event_slots.active == web.MAX_STATUS_STREAMS  # 断った分は枠を取らず、返さない
+
+
+# --- 知らせの流れ（ASGI を直接動かす。TestClient は終わらない応答をためてしまうため） ---
+
+class Stream:
+    """1本の知らせの接続の代わり。ASGI の呼び出しをそのまま動かす。"""
+
+    def __init__(self, app, path="/api/v1/status/events", fail_first_send=False, disconnected=False):
+        self.app, self.path = app, path
+        self.inbox: asyncio.Queue = asyncio.Queue()
+        self.outbox: asyncio.Queue = asyncio.Queue()
+        self.fail_first_send = fail_first_send
+        self.sent = 0
+        self.task = None
+        if disconnected:
+            self.inbox.put_nowait({"type": "http.disconnect"})
+        else:
+            self.inbox.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+
+    async def _receive(self):
+        return await self.inbox.get()
+
+    async def _send(self, message):
+        self.sent += 1
+        if self.fail_first_send and self.sent == 1:
+            raise OSError("接続が切れました")
+        await self.outbox.put(message)
+
+    def open(self):
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1",
+                 "method": "GET", "path": self.path, "raw_path": self.path.encode(), "query_string": b"",
+                 "headers": [(b"host", b"testserver")], "scheme": "http", "server": ("testserver", 80),
+                 "client": ("127.0.0.1", 1234), "root_path": ""}
+        self.task = asyncio.create_task(self.app(scope, self._receive, self._send))
+        return self
+
+    async def next(self, timeout=3.0):
+        return await asyncio.wait_for(self.outbox.get(), timeout)
+
+    async def start(self):
+        message = await self.next()
+        assert message["type"] == "http.response.start"
+        return message["status"], {k.decode().lower(): v.decode() for k, v in message["headers"]}
+
+    async def event(self, timeout=3.0) -> bytes:
+        message = await self.next(timeout)
+        assert message["type"] == "http.response.body"
+        return message["body"]
+
+    async def close(self):
+        self.inbox.put_nowait({"type": "http.disconnect"})
+        await asyncio.wait_for(self.task, 3.0)
+
+
+def _mark_of(body: bytes) -> str:
+    match = re.fullmatch(rb"event: mark\ndata: ([0-9a-f]{16})\n\n", body)
+    assert match, body
+    return match.group(1).decode()
+
+
+@pytest.fixture
+def fast_stream(monkeypatch):
+    monkeypatch.setattr(web, "STATUS_EVENT_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(web, "STATUS_EVENT_KEEPALIVE_SECONDS", 0.4)
+
+
+def test_events_first_message_is_only_a_mark_with_the_right_headers(store, fast_stream):
+    add(store, 1)
+    app = _app(store)
+
+    async def scenario():
+        stream = Stream(app).open()
+        status, headers = await stream.start()
+        assert status == 200
+        assert headers["content-type"].startswith("text/event-stream")
+        assert headers["cache-control"] == "no-store"
+        assert headers["x-accel-buffering"] == "no"
+        assert headers["content-security-policy"].startswith("default-src 'none'")
+        first = _mark_of(await stream.event())
+        assert first == store.change_mark(T0)
+        await stream.close()
+
+    asyncio.run(scenario())
+    assert app.state.status_event_slots.active == 0
+
+
+def test_events_send_a_new_mark_when_something_changes_and_keepalive_otherwise(store, fast_stream):
+    app = _app(store)
+
+    async def scenario():
+        stream = Stream(app).open()
+        await stream.start()
+        first = _mark_of(await stream.event())
+        add(store, 1)  # 変化
+        second = _mark_of(await stream.event())
+        assert second != first and second == store.change_mark(T0)
+        third = _mark_of(await stream.event())  # 変化が無くても、生存確認として同じ目印が届く
+        assert third == second
+        await stream.close()
+
+    asyncio.run(scenario())
+
+
+def test_events_contain_only_marks_never_titles_or_costs(store, fast_stream):
+    (job_id,) = [a["job_id"] for a in add(store, 1).accepted]
+    store.claim_next(at(1))
+    store.save_caption(job_id, {"title": "秘密の題名SECRET", "channel_name": "秘密のチャンネル"}, at(2))
+    store.save_summary(job_id, {}, {"cost_usd": 12.3456, "seconds": 3}, at(3))
+    app = _app(store)
+
+    async def scenario():
+        stream = Stream(app).open()
+        await stream.start()
+        for _ in range(4):
+            body = await stream.event()
+            _mark_of(body)  # event: mark と16桁の16進だけ
+            assert b"SECRET" not in body and b"12.3" not in body
+        await stream.close()
+
+    asyncio.run(scenario())
+
+
+def test_events_mark_changes_when_the_clock_crosses_japan_midnight(store, fast_stream):
+    now = {"t": datetime(2026, 11, 28, 14, 59, tzinfo=timezone.utc)}
+    app = _app(store, clock=lambda: now["t"])
+
+    async def scenario():
+        stream = Stream(app).open()
+        await stream.start()
+        first = _mark_of(await stream.event())
+        now["t"] = datetime(2026, 11, 28, 15, 0, 1, tzinfo=timezone.utc)
+        assert _mark_of(await stream.event()) != first
+        await stream.close()
+
+    asyncio.run(scenario())
+
+
+def test_events_allow_ten_and_refuse_the_eleventh_then_return_the_slot(store, fast_stream):
+    app = _app(store)
+
+    async def scenario():
+        streams = [Stream(app).open() for _ in range(web.MAX_STATUS_STREAMS)]
+        for s in streams:
+            assert (await s.start())[0] == 200
+            _mark_of(await s.event())
+        assert app.state.status_event_slots.active == web.MAX_STATUS_STREAMS
+        eleventh = Stream(app).open()
+        status, _ = await eleventh.start()
+        assert status == 503
+        await asyncio.wait_for(eleventh.task, 3.0)  # 断った応答は、すぐ終わる
+        assert app.state.status_event_slots.active == web.MAX_STATUS_STREAMS
+        await streams[0].close()  # 1本切ると枠が戻る
+        assert app.state.status_event_slots.active == web.MAX_STATUS_STREAMS - 1
+        again = Stream(app).open()
+        assert (await again.start())[0] == 200
+        for s in streams[1:] + [again]:
+            await s.close()
+
+    asyncio.run(scenario())
+    assert app.state.status_event_slots.active == 0
+
+
+def test_events_slot_returns_when_the_client_vanishes_without_a_disconnect_message_to_the_sender(store, fast_stream):
+    """送る側が切断に気づかなくても（uvicorn は切断後の send を黙って捨てる）、確かめの間隔で相手が切れたことに気づいて抜ける。"""
+    app = _app(store)
+
+    async def scenario():
+        stream = Stream(app).open()
+        await stream.start()
+        await stream.event()
+        stream.inbox.put_nowait({"type": "http.disconnect"})
+        await asyncio.wait_for(stream.task, 3.0)
+
+    asyncio.run(scenario())
+    assert app.state.status_event_slots.active == 0
+
+
+def test_events_slot_returns_when_the_first_send_fails(store, fast_stream):
+    """設計書レビューの指摘4：本文を一度も流し始められなくても、枠は戻る（応答全体の try/finally）。"""
+    app = _app(store)
+
+    async def scenario():
+        stream = Stream(app, fail_first_send=True).open()
+        with pytest.raises(OSError):
+            await asyncio.wait_for(stream.task, 3.0)
+
+    asyncio.run(scenario())
+    assert app.state.status_event_slots.active == 0
+
+
+def test_events_slot_returns_when_disconnect_arrives_before_the_stream_starts(store, fast_stream):
+    app = _app(store)
+
+    async def scenario():
+        stream = Stream(app, disconnected=True).open()
+        await asyncio.wait_for(stream.task, 3.0)
+
+    asyncio.run(scenario())
+    assert app.state.status_event_slots.active == 0
+
+
+def test_events_slot_returns_when_the_server_cancels_the_stream(store, fast_stream):
+    """worker を止めるとき、uvicorn は開いている知らせの処理を取り消す。そのときも枠は戻る。"""
+    app = _app(store)
+
+    async def scenario():
+        stream = Stream(app).open()
+        await stream.start()
+        await stream.event()
+        stream.task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stream.task
+
+    asyncio.run(scenario())
+    assert app.state.status_event_slots.active == 0
+
+
+def test_events_503_when_the_first_mark_cannot_be_read_and_no_slot_is_kept(store, monkeypatch, fast_stream):
+    app = _app(store)
+
+    def broken(now):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "change_mark", broken)
+
+    async def scenario():
+        stream = Stream(app).open()
+        status, _ = await stream.start()
+        assert status == 503
+        await asyncio.wait_for(stream.task, 3.0)
+
+    asyncio.run(scenario())
+    assert app.state.status_event_slots.active == 0
+
+
+def test_events_keep_running_when_a_later_read_fails(store, monkeypatch, fast_stream):
+    app = _app(store)
+    real = store.change_mark
+    calls = {"n": 0}
+
+    def flaky(now):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real(now)
+
+    monkeypatch.setattr(store, "change_mark", flaky)
+
+    async def scenario():
+        stream = Stream(app).open()
+        await stream.start()
+        first = _mark_of(await stream.event())
+        assert _mark_of(await stream.event()) == first  # 読めなかった回を飛ばして、次の確かめで生存確認が届く
+        await stream.close()
+
+    asyncio.run(scenario())
+
+
+# =====================================================================
+# step 2：止め方（設計書 §6-2 止め方）
+# =====================================================================
+
+class _FakeRunner:
+    def __init__(self):
+        self.stopped = threading.Event()
+        self.order = []
+
+    def stop(self):
+        self.order.append("stop")
+        self.stopped.set()
+
+
+def test_shutdown_lifespan_stops_runner_and_waits_for_the_pacer_thread(store):
+    runner = _FakeRunner()
+
+    def pacer_body():
+        runner.stopped.wait(5)  # 順番係は stop を呼ばれるまで動き続け、呼ばれたら終わる
+        runner.order.append("pacer-exit")
+
+    app = create_app(store, KEY, 155.0, clock=lambda: T0, status_page_origin=ORIGIN,
+                     lifespan=worker_main.worker_lifespan(runner))
+    app.state.pacer = threading.Thread(target=pacer_body, name="pacer", daemon=True)
+    app.state.pacer.start()
+    with TestClient(app) as client:
+        assert client.get("/healthz").status_code == 200
+        assert not runner.stopped.is_set()  # 動いている間は止めない
+    assert runner.stopped.is_set()  # アプリの終了処理で止める
+    assert not app.state.pacer.is_alive()  # 順番係の終わりまで待つ
+    assert runner.order == ["stop", "pacer-exit"]
+
+
+def test_main_build_wires_the_shutdown_lifespan_and_origin(tmp_path):
+    settings = load_settings(env={"WORKER_DB_PATH": str(tmp_path / "w.db"), "STATUS_PAGE_ORIGIN": ORIGIN},
+                             secrets_dir=_secrets(tmp_path))
+    store, runner, app = worker_main.build(settings)
+    assert isinstance(app.state.pacer, threading.Thread) and not app.state.pacer.is_alive()
+    paths = {route.path for route in app.routes}
+    assert {"/api/v1/status/events", "/api/v1/status/page"} <= paths
+    stopped = []
+    runner.stop = lambda: stopped.append(True)  # 偽の stop に差し替えて、終了処理が呼ぶことを確かめる
+    with TestClient(app):
+        assert not stopped
+    assert stopped == [True]
+
+
+def test_main_runs_uvicorn_with_a_short_graceful_shutdown(tmp_path, monkeypatch):
+    monkeypatch.setenv("WORKER_SECRETS_PATH", str(_secrets(tmp_path)))
+    monkeypatch.setenv("WORKER_DB_PATH", str(tmp_path / "w.db"))
+    seen = {}
+    fake_app = SimpleNamespace(state=SimpleNamespace(pacer=threading.Thread(target=lambda: None)))
+    monkeypatch.setattr(worker_main, "build", lambda settings: (None, SimpleNamespace(run_forever=lambda: None), fake_app))
+    monkeypatch.setattr(worker_main.uvicorn, "run", lambda app, **kwargs: seen.update(kwargs, app=app))
+    assert worker_main.main() == 0
+    assert seen["timeout_graceful_shutdown"] == 3
+    assert seen["app"] is fake_app

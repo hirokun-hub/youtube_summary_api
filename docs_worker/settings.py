@@ -5,6 +5,7 @@
 """
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,6 +31,9 @@ DEFAULT_GOOGLE_DOCS_API_BASE_URL = "https://docs.googleapis.com/v1"
 DEFAULT_PAUSE_PROBE_INTERVAL_SECONDS = 1800.0
 DEFAULT_PACER_INTERVAL_SECONDS = 60.0
 MIN_INTAKE_KEY_LENGTH = 32
+# 状態ページの自動更新（設計書001-2 §6-2）。CSP にそのまま書くので、http(s)://ホスト(:ポート) の形だけを受け付ける
+# （パス・クエリ・空白・* ・' ・; などの余計な指示を混ぜさせない）
+_STATUS_PAGE_ORIGIN_RE = re.compile(r"https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?")
 
 
 class SettingsError(RuntimeError):
@@ -66,6 +70,7 @@ class WorkerSettings:
     google_docs_api_base_url: str
     pause_probe_interval_seconds: float
     pacer_interval_seconds: float
+    status_page_origin: str = ""  # 空なら自動更新なし（今までどおり60秒ごとの読み直し）
 
 
 def _read_secret(directory: Path, name: str) -> str:
@@ -96,6 +101,17 @@ def _float_env(env: dict, name: str, default: float) -> float:
     return value
 
 
+def _status_page_origin(env: dict) -> str:
+    value = env.get("STATUS_PAGE_ORIGIN") or ""
+    if not value:
+        return ""
+    match = _STATUS_PAGE_ORIGIN_RE.fullmatch(value)
+    port = value.rsplit(":", 1)[-1] if match and re.search(r":[0-9]+$", value) else ""
+    if not match or (port and int(port) > 65535):
+        raise SettingsError("STATUS_PAGE_ORIGIN の形が正しくありません（http(s)://ホスト(:ポート) だけを書いてください）")
+    return value
+
+
 def load_settings(env: dict | None = None, secrets_dir: str | Path | None = None) -> WorkerSettings:
     """環境変数と秘密のファイルを読む。足りなければ SettingsError で起動を止める。"""
     env = dict(os.environ if env is None else env)
@@ -117,4 +133,5 @@ def load_settings(env: dict | None = None, secrets_dir: str | Path | None = None
         google_docs_api_base_url=(env.get("GOOGLE_DOCS_API_BASE_URL") or DEFAULT_GOOGLE_DOCS_API_BASE_URL).rstrip("/"),
         pause_probe_interval_seconds=_float_env(env, "PAUSE_PROBE_INTERVAL_SECONDS", DEFAULT_PAUSE_PROBE_INTERVAL_SECONDS),
         pacer_interval_seconds=_float_env(env, "PACER_INTERVAL_SECONDS", DEFAULT_PACER_INTERVAL_SECONDS),
+        status_page_origin=_status_page_origin(env),
     )

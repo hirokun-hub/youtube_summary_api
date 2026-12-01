@@ -8,7 +8,9 @@ import logging
 import os
 import sys
 import threading
+from contextlib import asynccontextmanager
 
+import anyio
 import uvicorn
 
 from docs_worker.caption_client import CaptionClient
@@ -38,6 +40,31 @@ def build_publisher(settings: WorkerSettings) -> GoogleDocsPublisher:
     )
 
 
+# 開いている知らせ（状態ページの自動更新の接続）を、worker を止めるときに打ち切るまでの秒数。
+# 知らせが開いたままだと uvicorn は止まらず、Compose の停止の猶予（既定10秒）を超えて強制終了になる（設計書001-2 §6-2「止め方」）
+GRACEFUL_SHUTDOWN_SECONDS = 3
+PACER_JOIN_SECONDS = 5
+
+
+def worker_lifespan(runner):
+    """アプリの終了処理で、処理ループを止めて終わりまで待つ（設計書001-2 §6-2「止め方」）。
+
+    uvicorn 0.35.0 は、受け取ったシグナルで止まり終えたあとに、同じシグナルを自分にもう一度送る。
+    SIGTERM で止めると uvicorn.run から戻らずにプロセスが終わり、main() の finally が動かないので、
+    止める処理は、そのシグナルの送り直しより前に動くアプリの終了処理（lifespan の shutdown）に置く。"""
+
+    @asynccontextmanager
+    async def lifespan(app):
+        yield
+        runner.stop()
+        pacer = getattr(app.state, "pacer", None)
+        if pacer is not None and pacer.is_alive():
+            await anyio.to_thread.run_sync(lambda: pacer.join(timeout=PACER_JOIN_SECONDS))
+        logger.info("処理ループを止めました")
+
+    return lifespan
+
+
 def build(settings: WorkerSettings):
     store = build_store(settings)
     secrets = settings.secrets
@@ -49,7 +76,10 @@ def build(settings: WorkerSettings):
         settings.jpy_per_usd,
         interval_seconds=settings.pacer_interval_seconds,
     )
-    app = create_app(store, secrets.intake_api_key, settings.jpy_per_usd)
+    app = create_app(store, secrets.intake_api_key, settings.jpy_per_usd,
+                     status_page_origin=settings.status_page_origin, lifespan=worker_lifespan(runner))
+    # 順番係（バックグラウンドの1本の処理ループ）。起動は main() が行い、止めて待つのは終了処理（worker_lifespan）が行う
+    app.state.pacer = threading.Thread(target=runner.run_forever, name="pacer", daemon=True)
     return store, runner, app
 
 
@@ -65,17 +95,14 @@ def main() -> int:
         return 2
 
     store, runner, app = build(settings)
-    pacer = threading.Thread(target=runner.run_forever, name="pacer", daemon=True)
-    pacer.start()
+    app.state.pacer.start()
     logger.info("順番係を起動しました（間隔 %.0f 秒）", settings.pacer_interval_seconds)
 
     host = os.getenv("WORKER_HOST", "0.0.0.0")
     port = int(os.getenv("WORKER_PORT", "8080"))
-    try:
-        uvicorn.run(app, host=host, port=port, log_level="info", access_log=False, server_header=False)
-    finally:
-        runner.stop()
-        pacer.join(timeout=5)
+    # 処理ループの停止と待ちは、アプリの終了処理（worker_lifespan）で行う。ここの finally には置かない
+    uvicorn.run(app, host=host, port=port, log_level="info", access_log=False, server_header=False,
+                timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS)
     return 0
 
 

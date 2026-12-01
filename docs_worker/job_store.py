@@ -4,6 +4,7 @@
 SQL は必ずプレースホルダで書く。公開する job_id は UUID4、内部の連番は外へ出さない。
 """
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -88,6 +89,11 @@ _ID_CHUNK = 500
 DEFAULT_PAUSE_PROBE_INTERVAL_SECONDS = 1800
 STATUS_LIST_LIMIT = 50
 STATUS_PAGE_SIZE = 20  # 状態ページの「完了」の1ページの件数（2026-11-29 ユーザーの依頼でページ分け）
+
+# 今の状態の目印（設計書001-2 §5-1）。通し番号は worker_state の1行に置き、書き込みのトランザクションが
+# 中身を変えるたびに、同じトランザクションの中で1つ増やす。salt は DB ごとの乱数で、目印を推測できない形にする
+_MARK_SEQ_KEY = "status_change_seq"
+_MARK_SALT_KEY = "status_mark_salt"
 
 PAUSE_REASON_OPENAI = "OpenAI の残高・利用上限切れ"
 PAUSE_REASON_GOOGLE_AUTH = "Google の許可切れ"
@@ -215,6 +221,30 @@ class PauseState:
     write_outage: bool = False
 
 
+class ProgressStage:
+    """処理中の1本の段階（設計書001-2 §5-2）。DB の列ではなく、今ある列から決める。"""
+    CAPTION = "caption"
+    SUMMARY = "summary"
+    DOCUMENT = "document"
+
+
+class StepResult:
+    """前の段階の結果。まだ何も無い（その段階より前に決まっていない）ときは None。"""
+    DONE = "done"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+@dataclass(frozen=True)
+class ProcessingProgress:
+    """処理中の1本が、いまどの段階にいて、いつからか（設計書001-2 §5-2・§6-2）。"""
+    stage: str                      # ProgressStage
+    stage_started_at: datetime      # その段階の開始時刻
+    started_at: datetime            # 今回の処理中になった時刻（last_attempt_at）
+    caption_result: str | None = None   # StepResult
+    summary_result: str | None = None
+
+
 @dataclass(frozen=True)
 class StatusSnapshot:
     pause: PauseState
@@ -234,6 +264,8 @@ class StatusSnapshot:
     completed_total: int = 0
     page: int = 1
     page_count: int = 1
+    change_mark: str = ""  # 表示と同じ読み取りで作った、今の状態の目印（設計書001-2 §5-1）
+    processing_progress: ProcessingProgress | None = None  # 処理中の1本の段階。処理中が無ければ None
 
 
 _SCHEMA = """
@@ -329,6 +361,8 @@ class JobStore:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
+            conn.execute("INSERT OR IGNORE INTO worker_state (key, value) VALUES (?, lower(hex(randomblob(16))))",
+                         (_MARK_SALT_KEY,))
         finally:
             conn.close()
 
@@ -363,12 +397,20 @@ class JobStore:
 
     @contextmanager
     def _tx(self):
-        """書き込み用のトランザクション（BEGIN IMMEDIATE）。1つの判断と保存を同じ書き込みにまとめる。"""
+        """書き込み用のトランザクション（BEGIN IMMEDIATE）。1つの判断と保存を同じ書き込みにまとめる。
+
+        中身が変わったときは、同じトランザクションの中で、書き込みの通し番号（今の状態の目印の元。§5-1）を1つ増やす。
+        巻き戻れば通し番号も巻き戻る。何も書かなかった（取り出す1本が無かったなど）ときは増やさない。"""
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                changes_before = conn.total_changes
                 yield conn
+                if conn.total_changes != changes_before:
+                    conn.execute(
+                        "INSERT INTO worker_state (key, value) VALUES (?, '1')"
+                        " ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1", (_MARK_SEQ_KEY,))
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -1008,6 +1050,51 @@ class JobStore:
         with self._read() as conn:
             return self._to_job(self._row(conn, job_id))
 
+    @staticmethod
+    def _mark_in(conn: sqlite3.Connection, now: datetime) -> str:
+        """今の状態の目印（16桁の16進）。書き込みの通し番号と日本時間の日付から作る（設計書001-2 §5-1）。
+        呼び出し元の読み取りトランザクションの中で読む（表示のデータと同じ時点を指すため）。"""
+        values = dict(conn.execute("SELECT key, value FROM worker_state WHERE key IN (?, ?)",
+                                   (_MARK_SEQ_KEY, _MARK_SALT_KEY)).fetchall())
+        day = now.astimezone(_JST).date().isoformat()
+        text = f"{values.get(_MARK_SALT_KEY, '')}|{values.get(_MARK_SEQ_KEY, '0')}|{day}"
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+    def change_mark(self, now: datetime) -> str:
+        """今の状態の目印だけを作る（知らせの側）。status_snapshot の目印と同じ作り方。"""
+        with self._read() as conn:
+            return self._mark_in(conn, now)
+
+    @staticmethod
+    def _progress_from_row(row: sqlite3.Row) -> ProcessingProgress:
+        """処理中の1本の段階を、今ある列だけで決める（設計書001-2 §5-2。上の行から順に当てはめる）。"""
+        attempt = row["last_attempt_at"] if row["last_attempt_at"] is not None else row["updated_at"]
+
+        def latest(*values: float | None) -> float:
+            return max(v for v in values if v is not None)
+
+        if row["doc_kind"] in (DocKind.CAPTION_FAILED, DocKind.SUMMARY_FAILED):
+            history = _loads(row["failure_history"], [])
+            try:
+                decided_at = datetime.fromisoformat(history[-1]["at"]).timestamp() if history else None
+            except (KeyError, TypeError, ValueError):
+                decided_at = None
+            if row["doc_kind"] == DocKind.CAPTION_FAILED:
+                results = (StepResult.FAILED, StepResult.SKIPPED)
+            else:
+                results = (StepResult.DONE, StepResult.FAILED)
+            stage, started = ProgressStage.DOCUMENT, latest(attempt, decided_at)
+        elif not row["caption_json"]:
+            stage, started, results = ProgressStage.CAPTION, attempt, (None, None)
+        elif not row["summary_json"]:
+            # 要約の段階の間に updated_at を変える保存は無い（費用の記録は別の表に足すだけ）。前提が崩れたらここを見直す
+            stage, started, results = ProgressStage.SUMMARY, latest(attempt, row["updated_at"]), (StepResult.DONE, None)
+        else:
+            stage, started = ProgressStage.DOCUMENT, latest(attempt, row["summary_saved_at"])
+            results = (StepResult.DONE, StepResult.DONE)
+        return ProcessingProgress(stage=stage, stage_started_at=_dt(started), started_at=_dt(attempt),
+                                  caption_result=results[0], summary_result=results[1])
+
     def status_snapshot(self, now: datetime, page: int = 1) -> StatusSnapshot:
         """状態ページ用の一覧と集計（今日・今月・先月・全期間の費用の合計を含む。日と月は日本時間で数える）。
         完了は新しい順に STATUS_PAGE_SIZE 件ずつのページに分け、page ページ目を返す（範囲の外は端のページにそろえる）。
@@ -1050,6 +1137,7 @@ class JobStore:
                         f"SELECT job_id, SUM(cost_usd) FROM summary_costs WHERE job_id IN ({marks}) GROUP BY job_id",
                         failed_ids).fetchall())
                 pause = self._pause_state(conn)
+                change_mark = self._mark_in(conn, now)  # 表示のデータと同じ読み取りで作る
             finally:
                 conn.execute("COMMIT")
         by_day = [0.0] * (next_month_start - month_start).days
@@ -1074,6 +1162,8 @@ class JobStore:
             completed_total=completed_total,
             page=page,
             page_count=page_count,
+            change_mark=change_mark,
+            processing_progress=self._progress_from_row(processing) if processing else None,
         )
 
 

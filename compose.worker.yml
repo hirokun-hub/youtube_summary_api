@@ -30,6 +30,8 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       CAPTION_API_URL: http://api:10000/api/v1/summary
       WORKER_DB_PATH: /app/data/worker/worker.db
+      # 状態ページの自動更新（設計書001-2）。CSP の connect-src に書く、Tailscale serve の住所（秘密ではない）。空なら自動更新なし
+      STATUS_PAGE_ORIGIN: https://endoke-pc.tailee48cd.ts.net:8445
     volumes:
       - ./data/worker:/app/data/worker
     secrets:
