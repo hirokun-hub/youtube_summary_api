@@ -276,7 +276,7 @@ def test_web_status_page_shows_channel_and_day_heading(client, store):
     _complete(store, "aaaaaaaaaaa", "動画", "DOC_A", channel="<b>テストch</b>")
     text = client.get("/").text
     assert '<div class="channel">&lt;b&gt;テストch&lt;/b&gt;</div>' in text
-    assert '<li class="day">11/28（土）</li>' in text  # NOW は日本時間 11/28 12:00
+    assert '<li class="day" data-key="day-11/28（土）">11/28（土）</li>' in text  # NOW は日本時間 11/28 12:00
 
 
 def test_web_status_page_pagination(client, store, monkeypatch):

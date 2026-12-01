@@ -49,6 +49,11 @@ def test_e2e_01_first_page_refreshes_by_itself():
         # 下へスクロールし、今日以外の日を選び、ページに印を付ける（ページそのものが読み直されたら消える印）
         _pick_day(browser, "2026-11-27")
         browser.js("(window.__e2eKeep = 1)")
+        # 変わっていない所は作り直さない：完了の一覧の画像と行・費用のグラフ・札は、画面が変わっても同じ要素のまま残る
+        browser.js("(window.__kept = [document.querySelector('ul.list img.thumb'), document.querySelector('ul.list li[data-key]'),"
+                   " document.querySelector('.daily'), document.getElementById('live'), document.querySelector('main')]).length")
+        kept = ("window.__kept.every(el => el && el.isConnected) && window.__kept[3] === document.getElementById('live')"
+                " && window.__kept[4] === document.querySelector('main')")
 
         def changed(label: str, expression: str) -> None:
             """いまの書き込みで、5秒以内に画面が変わり、スクロール・選んだ日・印・「自動更新」が残る。"""
@@ -56,6 +61,7 @@ def test_e2e_01_first_page_refreshes_by_itself():
             assert browser.js(SCROLL_Y) == 300, label
             assert browser.js(PICKED) == "2026-11-27", label
             assert browser.js("window.__e2eKeep") == 1, f"{label}：ページそのものが読み直されました"
+            assert browser.js(kept) is True, f"{label}：変わっていない所まで作り直されました"
             browser.wait_for(BADGE_ON, 3, f"{label}のあとも「自動更新」")
 
         waiting = 'document.querySelector(".strip .val").textContent'
@@ -65,10 +71,13 @@ def test_e2e_01_first_page_refreshes_by_itself():
         changed("受付", f'{waiting} === "1本"')
         job_id = server.claim()
         changed("処理中にした（字幕の段階）", f'{waiting} === "0本" && ({processing}).includes("字幕中")')
+        # 処理中のカードの画像も、段階が変わるあいだ同じ要素のまま残る
+        browser.js("(window.__procImg = document.querySelector('h2 + .card img.thumb')).tagName")
         server.save_caption(job_id, "進んでいく動画")
         changed("段階の切り替わり（要約）", f'({processing}).includes("要約中") && ({processing}).includes("進んでいく動画")')
         server.save_summary(job_id)
         changed("段階の切り替わり（文書）", f'({processing}).includes("文書中")')
+        assert browser.js("window.__procImg.isConnected") is True, "処理中のカードの画像が作り直されました"
         server.finish(job_id)
         changed("完了", 'document.querySelector("ul.list").innerText.includes("進んでいく動画")'
                         f' && ({processing}).trim() === "なし"')

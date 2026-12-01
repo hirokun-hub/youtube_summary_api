@@ -108,20 +108,56 @@ try {
   const notBehind = () => { clearTimeout(staleTimer); staleTimer = 0; };
   const caughtUp = () => { notBehind(); synced = true; };
 
-  // 新しい <main> に置き換える。スクロールの位置と、自分で選んだ日を戻す。
+  // 新しい画面と今の画面を比べて、変わった所だけを書き換える（<main> を丸ごと入れ替えない。変わっていない画像・
+  // 流れる棒・札を作り直すと、iPhone でチラついて見えるため）。同じものかどうかは、タグ・id・data-key・class で見分ける
+  const sig = n => n.nodeType !== 1 ? "#" + n.nodeType
+    : n.tagName + "#" + n.id + "|" + (n.getAttribute("data-key") || "") + "|" + (n.id ? "" : n.className);
+  const morph = (a, b) => {
+    if (a.nodeType !== 1) { if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }
+    if (a.id === "live") return;  // 札の見た目は show() が決める
+    for (const at of Array.from(a.attributes)) if (!b.hasAttribute(at.name)) a.removeAttribute(at.name);
+    for (const at of Array.from(b.attributes)) if (a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value);
+    if (a.hasAttribute("data-since")) return;  // 秒の文字は tick() が書く
+    const fresh = Array.from(b.childNodes);
+    let cur = a.firstChild;
+    // 今の位置のもの（cur）と新しいもの（nb）が合わないときは、nb がこの先の今の画面にあるか、cur がこの先の新しい画面に
+    // あるかを見て、近いほうに合わせる（消えた行は消し、増えた行は足し、その先の行はそのまま使う）
+    const ahead = (from, want) => { let d = 1; for (let n = from; n; n = n.nextSibling, d++) if (sig(n) === want) return d; return 0; };
+    fresh.forEach((nb, i) => {
+      const want = sig(nb);
+      let hit = null;
+      while (cur && !hit) {
+        if (sig(cur) === want) { hit = cur; cur = cur.nextSibling; break; }
+        if (nb.nodeType !== 1) break;
+        const inOld = ahead(cur.nextSibling, want);
+        if (!inOld) break;
+        if (cur.nodeType === 1) {
+          const mine = sig(cur), inNew = fresh.slice(i + 1).findIndex(n => sig(n) === mine) + 1;
+          if (inNew && inNew <= inOld) break;
+        }
+        const gone = cur; cur = cur.nextSibling; a.removeChild(gone);
+      }
+      if (!hit && nb.nodeType === 1 && nb.hasAttribute("data-key")) {  // 並びが変わった行は、作り直さずに動かす
+        for (let n = cur; n; n = n.nextSibling) if (sig(n) === want) { hit = n; break; }
+        if (hit) a.insertBefore(hit, cur);
+      }
+      if (hit) morph(hit, nb); else a.insertBefore(document.adoptNode(nb), cur);
+    });
+    while (cur) { const gone = cur; cur = cur.nextSibling; a.removeChild(gone); }
+  };
+
+  // 新しい画面に合わせる。スクロールの位置と、自分で選んだ日を戻す。
   // 一度も選んでいなければ新しい画面の今日に従い、選んだ日が新しい画面に無ければ（月が変わった）忘れて今日に従う
   const swap = next => {
-    const y = window.scrollY, date = pickedDate, focused = document.activeElement && document.activeElement.id === "live";
-    main().replaceWith(document.adoptNode(next));
-    if (focused && document.getElementById("live")) document.getElementById("live").focus({preventScroll: true});
+    const y = window.scrollY, date = pickedDate;
+    morph(main(), next);
     skew = Math.min(skew, skewOf(main()));
-    if (date) {
-      let found = false;
-      for (const radio of document.querySelectorAll('input[name="cost-day"]')) if (radio.dataset.date === date) { radio.checked = true; found = true; }
-      if (!found) pickedDate = "";
-    }
+    let found = false;
+    const radios = Array.from(document.querySelectorAll('input[name="cost-day"]'));
+    if (date) for (const radio of radios) if (radio.dataset.date === date) { radio.checked = true; found = true; }
+    if (!found) { pickedDate = ""; for (const radio of radios) radio.checked = radio.hasAttribute("checked"); }
     tick();
-    window.scrollTo(0, y);
+    if (window.scrollY !== y) window.scrollTo(0, y);
   };
 
   // 画面を読んで入れ替える。読み込みは同時に1本だけ。期限は、本文を読み切るまでを含めて10秒
@@ -706,7 +742,7 @@ def _with_day_headings(jobs: list[Job], render) -> str:
     for job in jobs:
         label = _day_label(job.completed_at)
         if label != last:
-            out.append(f'<li class="day">{_e(label)}</li>')
+            out.append(f'<li class="day" data-key="day-{_e(label)}">{_e(label)}</li>')
             last = label
         out.append(render(job))
     return "".join(out)
@@ -784,7 +820,7 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
             title = '<span class="pending-title">題名を取得中…</span>'
             meta = f'<div class="channel">{_e(p.video_id)}</div>'
         progress = _stage_progress(snap.processing_progress, now) if snap.processing_progress else ""
-        processing = f'<div class="card">{_video_row(p, title, meta)}{progress}</div>'
+        processing = f'<div class="card" data-key="{_e(p.job_id)}">{_video_row(p, title, meta)}{progress}</div>'
 
     def completed_item(job: Job) -> str:
         record = job.processing_record or {}
@@ -796,7 +832,7 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
         parts.append(_e(_yen(float(cost), jpy_per_usd)))
         note = '<div class="note">書式の設定に失敗</div>' if job.layout_failed else ""
         meta = f'<div class="meta">{"・".join(parts)}</div>{note}'
-        return f'<li>{_video_row(job, _doc_link(job), meta)}</li>'
+        return f'<li data-key="{_e(job.job_id)}">{_video_row(job, _doc_link(job), meta)}</li>'
 
     def failed_item(job: Job) -> str:
         reason = _e(job.final_reason if job.document_missing else reason_label(job.final_reason))
@@ -810,7 +846,7 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
         parts = [_e(_clock_time(job.completed_at)), f"{float(seconds):.0f}秒" if seconds is not None else "—",
                  _e(_yen(snap.failed_cost_usd.get(job.job_id, 0.0), jpy_per_usd))]
         meta = f'<div class="meta">{"・".join(parts)}・理由：{reason}</div>{note}'
-        return f'<li>{_video_row(job, title, meta)}</li>'
+        return f'<li data-key="{_e(job.job_id)}">{_video_row(job, title, meta)}</li>'
 
     completed = (_with_day_headings(snap.recent_completed, completed_item)
                  or '<li class="empty">まだありません</li>')
@@ -826,7 +862,7 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
                  '<span id="live-text">自動更新</span></button>'
                  if first_page else "")
         pills = f'<span class="pills">{pill}{badge}</span>'
-        # 画面の入れ替えで <main> ごと新しくなるので、時刻と目印は <main> に付ける。目印は1ページ目だけ
+        # script は、画面を合わせるたびに <main> の時刻と目印も新しい値に書き換える。目印は1ページ目だけ
         main_attrs = (f' data-now="{int(now.timestamp() * 1000)}"'
                       + (f' data-mark="{_e(snap.change_mark)}"' if first_page else ""))
         script = f"<script>{STATUS_PAGE_SCRIPT}</script>"
