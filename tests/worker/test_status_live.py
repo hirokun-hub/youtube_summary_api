@@ -1144,3 +1144,83 @@ def test_cost_chart_radios_carry_japan_dates(store):
     html = _page(store, now=T0)  # 日本時間 11/28
     dates = re.findall(r'id="cd(\d+)" class="sr" data-date="([^"]+)"', html)
     assert len(dates) == 28 and dates[0] == ("1", "2026-11-01") and dates[-1] == ("28", "2026-11-28")
+
+
+# =====================================================================
+# 受付したらすぐ始める・次の1本までの残りを出す（2026-12-02 ユーザー決定。設計書 §5-6）
+# =====================================================================
+
+def test_intake_wakes_the_pacer_only_when_something_new_is_accepted(store):
+    calls = []
+    app = create_app(store, KEY, 155.0, clock=lambda: T0, on_accept=lambda: calls.append(1))
+    client = TestClient(app)
+    assert client.post("/api/v1/jobs", json={"url": V1}, headers={"x-api-key": KEY}).status_code == 202
+    assert calls == [1]
+    client.post("/api/v1/jobs", json={"url": V1}, headers={"x-api-key": KEY})  # 同じ動画（まとめ）では起こさない
+    assert calls == [1]
+    client.post("/api/v1/jobs", json={"url": "https://example.com/"}, headers={"x-api-key": KEY})  # 断りでも起こさない
+    assert calls == [1]
+
+
+def test_runner_wake_ends_the_wait_early_and_stop_does_too(store):
+    from docs_worker.job_runner import JobRunner
+    runner = JobRunner(store, None, None, None, 155.0)
+    started = time.monotonic()
+    runner._sleep(0.05)                      # 起こされなければ、言われた秒数だけ待つ
+    assert time.monotonic() - started >= 0.04
+    runner.wake()
+    started = time.monotonic()
+    runner._sleep(30)                        # 起こされていれば、すぐ戻る
+    assert time.monotonic() - started < 1
+    started = time.monotonic()
+    runner._sleep(0.05)                      # 1回起きたら、合図は消える
+    assert time.monotonic() - started >= 0.04
+    runner.stop()
+    started = time.monotonic()
+    runner._sleep(30)
+    assert time.monotonic() - started < 1
+
+
+def test_run_forever_starts_the_first_job_right_after_wake(store):
+    """何も無いときに受け付けた1本目は、次の周回（1分後）を待たずに取り出される。"""
+    import threading
+    from docs_worker.job_runner import JobRunner
+    runner = JobRunner(store, None, None, None, 155.0)
+    claimed = threading.Event()
+    runner.run_once = lambda now=None: (claimed.set() if store.claim_next(datetime.now(timezone.utc)) else None) or "idle"
+    thread = threading.Thread(target=runner.run_forever, daemon=True)
+    thread.start()
+    time.sleep(0.3)                          # 最初の周回は空振りして、1分の待ちに入っている
+    assert not claimed.is_set()
+    store.add_videos([(vid(1), f"https://youtu.be/{vid(1)}")], datetime.now(timezone.utc))
+    runner.wake()
+    assert claimed.wait(3), "起こしても、待ちの1本を取り出しませんでした"
+    runner.stop()
+    thread.join(3)
+    assert not thread.is_alive()
+
+
+def test_page_shows_time_until_the_next_job_while_waiting_for_the_caption_interval(store):
+    add(store, 1)
+    store.set_caption_next_allowed_at(at(18))
+    html = TestClient(_app(store)).get("/").text
+    until = int(at(18).timestamp() * 1000)
+    assert f'次の1本まで あと <span class="elapsed" data-until="{until}">18秒</span>' in html
+    assert f'<span class="bar" data-until="{until}" style="width:70.0%"></span>' in html
+    assert "字幕の取得は1分に1回です" in html and '<p class="empty">なし</p>' not in html
+
+
+def test_page_says_soon_when_the_interval_has_passed_and_nothing_while_idle_paused_or_processing(store):
+    client = TestClient(_app(store))
+    store.set_caption_next_allowed_at(at(18))
+    assert '<p class="empty">なし</p>' in client.get("/").text and 'class="card next' not in client.get("/").text  # 待ちが無い
+    add(store, 1)
+    store.set_caption_next_allowed_at(at(-5))
+    html = client.get("/").text
+    assert '<div class="card next soon" role="status">' in html and "まもなく始まります" in html and 'data-until="' not in html
+    store.set_caption_next_allowed_at(at(18))
+    store.pause("OpenAI の残高・利用上限切れ", T0)
+    assert 'class="card next' not in client.get("/").text                      # 一時停止中は出さない
+    store.resume()
+    store.claim_next(T0)
+    assert 'class="card next' not in client.get("/").text                      # 処理中の1本があれば、そのカードを出す

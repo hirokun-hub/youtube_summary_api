@@ -115,7 +115,7 @@ def test_e2e_02_stage_progress_moves():
         server.save_summary(job_id)
         _segments_are(browser, [("done", "✓字幕"), ("done", "✓要約"), ("now", r"文書中 \d+秒")])
         server.finish(job_id)
-        browser.wait_for('document.querySelector("h2 + .empty") !== null', 5, "処理中が「なし」")
+        browser.wait_for('document.querySelector("h2 + .card.next") !== null', 5, "処理中が無く、待ちが1本（次の1本の案内）")
         server.finish(server.claim())  # 巻き戻りの確かめで受け付けた1本を片付ける（字幕・要約なしで完了にする近道）
         browser.wait_for('document.querySelector(".strip .val").textContent === "0本"', 5, "待ちが0本")
 

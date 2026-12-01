@@ -266,6 +266,7 @@ class StatusSnapshot:
     page_count: int = 1
     change_mark: str = ""  # 表示と同じ読み取りで作った、今の状態の目印（設計書001-2 §5-1）
     processing_progress: ProcessingProgress | None = None  # 処理中の1本の段階。処理中が無ければ None
+    caption_next_allowed_at: datetime | None = None  # 字幕 API を次に呼んでよい時刻（同じ読み取りで読む。無ければ None）
 
 
 _SCHEMA = """
@@ -1137,6 +1138,8 @@ class JobStore:
                         f"SELECT job_id, SUM(cost_usd) FROM summary_costs WHERE job_id IN ({marks}) GROUP BY job_id",
                         failed_ids).fetchall())
                 pause = self._pause_state(conn)
+                allowed = conn.execute(
+                    "SELECT value FROM worker_state WHERE key = 'caption_next_allowed_at'").fetchone()
                 change_mark = self._mark_in(conn, now)  # 表示のデータと同じ読み取りで作る
             finally:
                 conn.execute("COMMIT")
@@ -1148,6 +1151,7 @@ class JobStore:
             pause=pause,
             queued_count=counts.get(JobStatus.QUEUED, 0),
             retry_wait_count=counts.get(JobStatus.RETRY_WAIT, 0),
+            caption_next_allowed_at=_dt(float(allowed["value"])) if allowed else None,
             processing=self._to_job(processing) if processing else None,
             recent_completed=[self._to_job(r) for r in completed],
             failed=[self._to_job(r) for r in failed],

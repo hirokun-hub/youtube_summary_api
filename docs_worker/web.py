@@ -7,6 +7,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -73,6 +74,13 @@ try {
   const tick = () => {
     const now = Date.now() - skew;
     for (const el of document.querySelectorAll("[data-since]")) el.textContent = fmt((now - Number(el.dataset.since)) / 1000);
+    // 次の1本が始まるまでの残り（字幕 API を次に呼んでよい時刻まで）。数字を減らし、棒を伸ばす。0になったら「まもなく」に替える
+    for (const el of document.querySelectorAll("[data-until]")) {
+      const left = Number(el.dataset.until) - now, box = el.closest(".next");
+      if (el.classList.contains("bar")) el.style.width = Math.min(100, Math.max(0, 100 - left / 600)) + "%";
+      else el.textContent = fmt(Math.ceil(Math.max(0, left) / 1000));
+      if (box && left <= 0) box.classList.add("soon");
+    }
   };
   tick();
   setInterval(guard(tick), 1000);
@@ -117,7 +125,7 @@ try {
     if (a.id === "live") return;  // 札の見た目は show() が決める
     for (const at of Array.from(a.attributes)) if (!b.hasAttribute(at.name)) a.removeAttribute(at.name);
     for (const at of Array.from(b.attributes)) if (a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value);
-    if (a.hasAttribute("data-since")) return;  // 秒の文字は tick() が書く
+    if (a.hasAttribute("data-since") || a.hasAttribute("data-until")) return;  // 秒の文字と棒は tick() が書く
     const fresh = Array.from(b.childNodes);
     let cur = a.firstChild;
     // 今の位置のもの（cur）と新しいもの（nb）が合わないときは、nb がこの先の今の画面にあるか、cur がこの先の新しい画面に
@@ -459,8 +467,9 @@ class _StatusEventStream(Response):
 
 def create_app(store: JobStore, intake_api_key: str, jpy_per_usd: float,
                clock: Callable[[], datetime] | None = None, status_page_origin: str = "",
-               lifespan=None) -> FastAPI:
-    """status_page_origin が空なら、今までどおり（JavaScript なし・60秒ごとの読み直し・知らせの入口は無い）。
+               lifespan=None, on_accept: Callable[[], None] | None = None) -> FastAPI:
+    """on_accept は、新しい1本を受け付けたあとに呼ぶ（順番係を起こして、すぐ始めさせる。main.py）。
+    status_page_origin が空なら、今までどおり（JavaScript なし・60秒ごとの読み直し・知らせの入口は無い）。
     lifespan は、アプリの終了処理（worker を止めるときに処理ループを止める。main.py）を渡すために使う。"""
     clock = clock or (lambda: datetime.now(timezone.utc))
     expected_key = intake_api_key.encode("utf-8")
@@ -498,6 +507,8 @@ def create_app(store: JobStore, intake_api_key: str, jpy_per_usd: float,
             })
 
         result = await run_in_threadpool(store.add_videos, refs, clock())
+        if result.accepted and on_accept is not None:
+            on_accept()
         jobs = ([{**a, "merged": False} for a in result.accepted] + [{**m, "merged": True} for m in result.merged])
         logger.info("受付: 新規=%d まとめ=%d 断り=%d 待ち=%d",
                     len(result.accepted), len(result.merged), len(rejected), result.queued_count)
@@ -720,9 +731,16 @@ button.live:focus-visible{outline:2px solid var(--accent);outline-offset:-6px}
 .seg.skipped .track{background:repeating-linear-gradient(90deg,var(--line) 0 6px,transparent 6px 10px)}
 .seg.now .name{color:var(--accent);font-weight:700}
 .elapsed{font-variant-numeric:tabular-nums}
+.next .head{font-weight:700}
+.next .track{display:block;height:6px;margin:8px 0;border-radius:3px;background:color-mix(in srgb,var(--accent) 22%,transparent);overflow:hidden;position:relative}
+.next .bar{display:block;height:100%;border-radius:3px;background:var(--accent);transition:width 1s linear}
+.next .why{font-size:.85rem;color:var(--muted)}
+.next .soon-text,.next.soon .count,.next.soon .bar{display:none}
+.next.soon .soon-text{display:inline}
+.next.soon .track::after{content:"";position:absolute;top:0;bottom:0;left:0;width:45%;border-radius:3px;background:var(--accent);animation:slide 1.6s ease-in-out infinite}
 .pending-title{color:var(--muted);font-weight:600}
 .progress .total{margin-top:8px;color:var(--muted);font-size:.9rem}
-@media (prefers-reduced-motion:reduce){.live.on i,.live.busy i,.seg.now .track::after{animation:none;transform:none}}
+@media (prefers-reduced-motion:reduce){.live.on i,.live.busy i,.seg.now .track::after,.next.soon .track::after{animation:none;transform:none}.next .bar{transition:none}}
 """
 
 
@@ -821,6 +839,25 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
             meta = f'<div class="channel">{_e(p.video_id)}</div>'
         progress = _stage_progress(snap.processing_progress, now) if snap.processing_progress else ""
         processing = f'<div class="card" data-key="{_e(p.job_id)}">{_video_row(p, title, meta)}{progress}</div>'
+
+    elif snap.queued_count and not pause.paused:
+        # 処理中が無く、待ちがある：次の1本が始まるまでの残りを出す（止まっているように見せない）。
+        # 残りは、字幕 API を次に呼んでよい時刻まで（順番係はその時刻に起きる）。もう過ぎていれば「まもなく」
+        allowed = snap.caption_next_allowed_at
+        left = (allowed - now).total_seconds() if allowed else 0.0
+        if left > 0:
+            until = int(allowed.timestamp() * 1000)
+            width = min(100.0, max(0.0, 100 - left / 0.6))
+            processing = (f'<div class="card next" role="status"><div class="head">'
+                          f'<span class="count">次の1本まで あと <span class="elapsed" data-until="{until}">'
+                          f'{_elapsed_text(math.ceil(left))}</span></span>'
+                          f'<span class="soon-text">まもなく始まります</span></div>'
+                          f'<span class="track"><span class="bar" data-until="{until}" style="width:{width:.1f}%"></span></span>'
+                          f'<div class="why">字幕の取得は1分に1回です</div></div>')
+        else:
+            processing = ('<div class="card next soon" role="status"><div class="head">'
+                          '<span class="soon-text">まもなく始まります</span></div>'
+                          '<span class="track"></span></div>')
 
     def completed_item(job: Job) -> str:
         record = job.processing_record or {}

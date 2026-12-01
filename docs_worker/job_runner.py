@@ -85,7 +85,8 @@ class JobRunner:
         self._force_probe = False
         self._last_caption_call: float | None = None
         self._stop = threading.Event()
-        self._wait = wait or self._stop.wait  # 次の周回まで待つ（テストでは時計を進める関数を渡す）
+        self._wake = threading.Event()  # 受付があったら、次の周回を待たずに起きる（wake）
+        self._wait = wait or self._sleep  # 次の周回まで待つ（テストでは時計を進める関数を渡す）
 
     # --- 起動と停止 ---
 
@@ -101,6 +102,18 @@ class JobRunner:
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
+
+    def wake(self) -> None:
+        """受付があったときに呼ぶ。待っている順番係を起こし、次の周回をすぐ始めさせる（1本目を最長1分待たせない）。
+        1本の処理の途中で呼ばれたときは、その処理が終わった直後に次の周回へ進む。
+        字幕 API の1分の間隔は、字幕を呼ぶ直前の予約の確かめ（_fetch_caption）が守るので、起こしても破らない。"""
+        self._wake.set()
+
+    def _sleep(self, seconds: float) -> None:
+        """次の周回まで待つ。wake() か stop() で早く起きる。"""
+        self._wake.wait(seconds)
+        self._wake.clear()
 
     def run_forever(self) -> None:
         """1分ごとに1回動く。字幕 API の呼び出しの間は、少なくとも1分あける。"""

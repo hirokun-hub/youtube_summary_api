@@ -67,8 +67,20 @@ def test_e2e_01_first_page_refreshes_by_itself():
         waiting = 'document.querySelector(".strip .val").textContent'
         processing = 'document.querySelector("h2 + .card, h2 + .empty").innerText'
 
+        # 待ちがあって処理中が無い間は、「次の1本まで あと◯秒」が出て、秒が減り、棒が伸びる（止まって見えない）
+        server.store.set_caption_next_allowed_at(server.now() + timedelta(seconds=30))
         server.accept()
-        changed("受付", f'{waiting} === "1本"')
+        changed("受付", f'{waiting} === "1本" && ({processing}).includes("次の1本まで あと")')
+        left = 'parseInt(document.querySelector(".next .elapsed[data-until]").textContent)'
+        bar = 'parseFloat(document.querySelector(".next .bar").style.width)'
+        left_before, bar_before = browser.js(left), browser.js(bar)
+        assert 20 <= left_before <= 30 and 50 <= bar_before <= 67, (left_before, bar_before)
+        time.sleep(3)
+        assert browser.js(left) < left_before and browser.js(bar) > bar_before
+        # 呼んでよい時刻を過ぎたら、「まもなく始まります」に替わる（画面は読み直さない。script が替える）
+        server.store.set_caption_next_allowed_at(server.now() + timedelta(seconds=2))
+        browser.wait_for('document.querySelector(".next.soon") !== null', 8, "まもなく始まります")
+        assert "まもなく始まります" in browser.js(f"({processing})") and "あと" not in browser.js(f"({processing})")
         job_id = server.claim()
         changed("処理中にした（字幕の段階）", f'{waiting} === "0本" && ({processing}).includes("字幕中")')
         # 処理中のカードの画像も、段階が変わるあいだ同じ要素のまま残る

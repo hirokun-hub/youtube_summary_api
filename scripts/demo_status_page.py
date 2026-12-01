@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import uvicorn
@@ -40,8 +40,8 @@ CAPTION_SECONDS = 4            # 字幕の段階を見せる時間
 SUMMARY_SECONDS_MAX = 40       # 要約の段階を見せる時間の上限（見本の実際の要約の秒数を、ここまでで使う）
 DOCUMENT_SECONDS = 6           # 文書の段階を見せる時間
 FAILED_DOCUMENT_SECONDS = 25   # 失敗文書の段階を見せる時間（読み上げを確かめられる長さ）
-IDLE_SECONDS = 12              # 1本終わってから、次の見本を受け付けるまで
-QUEUED_SECONDS = 4             # 受け付けてから、処理中にするまで（待ちの帯が変わるのを見せる）
+IDLE_SECONDS = 3               # 1本終わってから、次の見本を受け付けるまで
+QUEUED_SECONDS = 3             # 受け付けてから、処理中にするまで（待ちの帯が変わるのを見せる）
 MODES = ("normal", "caption_failed", "summary_failed")
 TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale が端末に割り当てる住所の範囲
 PARKED_UNTIL = 9_999_999_999.0  # 写した DB にあった待ちの1本を、デモの間は取り出さない（遠い先の時刻）
@@ -159,8 +159,13 @@ def run_one(store: JobStore, sample: dict, mode: str) -> None:
     if not accepted:
         return  # 同じ動画が、写した DB の待ちに残っている。その1本には触らず、次の見本へ
     job_id = accepted[0]["job_id"]
-    time.sleep(QUEUED_SECONDS)
+    # 本物の順番係と同じく、字幕 API を次に呼んでよい時刻まで待ってから始める（「次の1本まで あと◯秒」を見せる）。
+    # 始めるときに、本物と同じく「いま＋1分＋余裕」を次に呼んでよい時刻として残す
+    allowed = store.caption_next_allowed_at()
+    until_allowed = (allowed - now()).total_seconds() if allowed else 0.0
+    time.sleep(max(QUEUED_SECONDS, until_allowed + 0.5))
     _claim(store, job_id)
+    store.set_caption_next_allowed_at(now() + timedelta(seconds=61))
     title = {"title": (sample["caption"] or {}).get("title"), "channel_name": (sample["caption"] or {}).get("channel_name")}
     time.sleep(CAPTION_SECONDS)
     if mode == "caption_failed":

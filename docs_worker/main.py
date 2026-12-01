@@ -95,7 +95,8 @@ def build(settings: WorkerSettings):
         interval_seconds=settings.pacer_interval_seconds,
     )
     app = create_app(store, secrets.intake_api_key, settings.jpy_per_usd,
-                     status_page_origin=settings.status_page_origin, lifespan=worker_lifespan(runner))
+                     status_page_origin=settings.status_page_origin, lifespan=worker_lifespan(runner),
+                     on_accept=runner.wake)
     # 順番係（バックグラウンドの1本の処理ループ）。起動は main() が行い、止めて待つのは終了処理（worker_lifespan）が行う
     app.state.pacer = threading.Thread(target=runner.run_forever, name="pacer", daemon=True)
     return store, runner, app
