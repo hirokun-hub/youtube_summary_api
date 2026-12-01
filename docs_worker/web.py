@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from starlette.datastructures import MutableHeaders
 from starlette.responses import Response
 
-from docs_worker.job_store import Job, JobStore
+from docs_worker.job_store import Job, JobStore, ProcessingProgress, ProgressStage, StepResult
 from docs_worker.models import reason_label
 from docs_worker.settings import validate_status_page_origin
 from docs_worker.youtube_url import extract_video_id
@@ -48,10 +48,119 @@ MAX_STATUS_STREAMS = 10                        # 知らせの同時接続の上�
 STATUS_EVENT_POLL_SECONDS = 2.0                # 目印を作り直す間隔（相手が切れたかの確かめも同じ間隔）
 STATUS_EVENT_KEEPALIVE_SECONDS = 20.0          # 変化が無くても目印を送る間隔（生存確認）
 
-# 状態ページに埋める script（定数1つ。外のファイルにしない。CSP の script-src は、この中身のハッシュだけを許す）
-# TODO(step 3): 自動更新の中身を書く（毎秒の経過時間・EventSource・画面の入れ替え・再接続）。
-# ここは枠だけ。中身は </script> を含めないこと。変えると CSP のハッシュも自動で変わる
-STATUS_PAGE_SCRIPT = "/* 状態ページの自動更新（設計書001-2 §6-2「埋める script」）。step 3 で実装する */"
+# 状態ページに埋める script（定数1つ。外のファイルにしない。CSP の script-src は、この中身のハッシュだけを許す）。
+# 中身は </script> を含めないこと。変えると CSP のハッシュも自動で変わる（設計書001-2 §6-2「埋める script」）
+STATUS_PAGE_SCRIPT = r"""(() => {
+"use strict";
+const EVENTS = "/api/v1/status/events", PAGE = "/api/v1/status/page";
+// 自動更新が動かないとき（EventSource が無い・途中で例外）だけ、60秒後に / を読み直す
+let fellBack = false;
+const fallback = () => { if (fellBack) return; fellBack = true; setTimeout(() => location.replace("/"), 60000); };
+const guard = fn => (...args) => { try { return fn(...args); } catch (e) { fallback(); } };
+try {
+  const main = () => document.querySelector("main");
+  // ブラウザの時計がずれていても正しく数えるため、サーバーの時刻との差を引く
+  const skewOf = el => Date.now() - Number(el.dataset.now || Date.now());
+  let skew = skewOf(main());
+  const fmt = s => {
+    s = Math.max(0, Math.floor(s));
+    if (s >= 3600) return Math.floor(s / 3600) + "時間" + Math.floor(s % 3600 / 60) + "分";
+    if (s >= 60) return Math.floor(s / 60) + "分" + (s % 60) + "秒";
+    return s + "秒";
+  };
+  const tick = () => {
+    const now = Date.now() - skew;
+    for (const el of document.querySelectorAll("[data-since]")) el.textContent = fmt((now - Number(el.dataset.since)) / 1000);
+  };
+  tick();
+  setInterval(guard(tick), 1000);
+  if (!main().dataset.mark) return;  // 2ページ目より後：時計だけ動かす
+  if (!window.EventSource || !window.fetch || !window.DOMParser || !window.AbortController) { fallback(); return; }
+
+  const pageMark = () => main().dataset.mark || "";
+  let es = null, sseOk = false, synced = true, lastMark = "", sseWait = 5, sseTimer = 0, watchdog = 0;
+  let loading = false, again = false, pageWait = 5, pageTimer = 0;
+  // 「自動更新」と出すのは、知らせが届いていて、画面が知らせの目印に追いついているときだけ
+  const show = () => {
+    const on = sseOk && synced, badge = document.getElementById("live"), text = document.getElementById("live-text");
+    if (badge) badge.className = "live " + (on ? "on" : "off");
+    if (text) text.textContent = on ? "自動更新" : "再接続中";
+  };
+
+  // 新しい <main> に置き換える。スクロールの位置と、自分で選んでいた日を戻す（今日のままなら、新しい画面の今日に従う）
+  const swap = next => {
+    const y = window.scrollY, picked = document.querySelector('input[name="cost-day"]:checked');
+    const date = picked && !picked.defaultChecked ? picked.dataset.date : "";
+    main().replaceWith(document.adoptNode(next));
+    skew = skewOf(main());
+    if (date) for (const radio of document.querySelectorAll('input[name="cost-day"]')) if (radio.dataset.date === date) radio.checked = true;
+    tick();
+    window.scrollTo(0, y);
+  };
+
+  // 画面を読んで入れ替える。読み込みは同時に1本だけ。期限は、本文を読み切るまでを含めて10秒
+  const refresh = async () => {
+    if (loading) { again = true; return; }
+    loading = true; again = false;
+    clearTimeout(pageTimer); pageTimer = 0;
+    const ctl = new AbortController(), limit = setTimeout(() => ctl.abort(), 10000);
+    let ok = false;
+    try {
+      const res = await fetch(PAGE, {cache: "no-store", signal: ctl.signal});
+      if (res.status !== 200 || !/^text\/html\b/i.test(res.headers.get("content-type") || "")) throw new Error("status");
+      const next = new DOMParser().parseFromString(await res.text(), "text/html").querySelector("main[data-mark]");
+      if (!next) throw new Error("main");
+      swap(next);
+      ok = true;
+    } catch (e) {}
+    clearTimeout(limit);
+    loading = false;
+    if (ok) {
+      synced = true; pageWait = 5;
+      if (again && lastMark !== pageMark()) refresh();  // 読んでいる間に次の知らせが来ていた
+    } else {
+      // 今の画面を残し、あいだをあけて読み直す。知らせのつながりは閉じない
+      synced = false;
+      pageTimer = setTimeout(refresh, pageWait * 1000);
+      pageWait = Math.min(pageWait * 2, 60);
+    }
+    show();
+  };
+
+  const onMark = e => {
+    lastMark = e.data; sseOk = true; sseWait = 5;
+    arm();
+    if (lastMark === pageMark()) { synced = true; pageWait = 5; clearTimeout(pageTimer); pageTimer = 0; }
+    else if (!pageTimer) refresh();
+    show();
+  };
+  const down = () => { sseOk = false; synced = false; show(); };
+  const retry = () => {
+    down();
+    if (es) { es.close(); es = null; }
+    clearTimeout(watchdog); clearTimeout(sseTimer);
+    sseTimer = setTimeout(guard(connect), sseWait * 1000);
+    sseWait = Math.min(sseWait * 2, 60);
+  };
+  const arm = () => { clearTimeout(watchdog); watchdog = setTimeout(guard(retry), 40000); };
+  const connect = () => {
+    clearTimeout(sseTimer);
+    if (es) es.close();
+    const source = es = new EventSource(EVENTS);
+    arm();
+    source.addEventListener("mark", guard(e => { if (source === es) onMark(e); }));
+    // CLOSED（503 など。ブラウザはつなぎ直さない）のときだけ作り直す。CONNECTING はブラウザが自分でつなぎ直している
+    source.onerror = guard(() => { if (source !== es) return; down(); if (source.readyState === 2) retry(); });
+  };
+  document.addEventListener("visibilitychange", guard(() => {
+    if (document.visibilityState !== "visible") return;
+    sseWait = 5;
+    connect();
+    if (pageTimer) refresh();
+  }));
+  connect();
+} catch (e) { fallback(); }
+})();"""
 
 
 def script_hash(script: str) -> str:
@@ -406,7 +515,8 @@ def _daily_chart(by_day: tuple[float, ...], month: int, today: int, now: datetim
         weekday = _WEEKDAYS[(now.astimezone(_JST).replace(day=n)).weekday()]
         text = f"{month}/{n}（{weekday}） {_yen(usd, jpy_per_usd)}"
         checked = " checked" if n == today else ""
-        radios.append(f'<input type="radio" name="cost-day" id="cd{n}" class="sr"{checked}>')
+        date = now.astimezone(_JST).replace(day=n).strftime("%Y-%m-%d")  # 画面を入れ替えたあと、同じ日を選び直すための目印
+        radios.append(f'<input type="radio" name="cost-day" id="cd{n}" class="sr" data-date="{date}"{checked}>')
         readouts.append(f'<span class="r r{n}">{_e(text)}</span>')
         fill = ('<span class="fill zero"></span>' if usd <= 0
                 else f'<span class="fill" style="height:max(3px,{100 * usd / peak:.1f}%)"></span>')
@@ -502,6 +612,31 @@ ul.list li.day{background:none;border:0;padding:12px 2px 2px;margin:0;color:var(
 .pager a,.pager .off{display:inline-flex;align-items:center;min-height:44px;padding:0 14px;border:1px solid var(--line);border-radius:10px;background:var(--card);text-decoration:none}
 .pager .off{color:var(--muted);opacity:.5}
 .pos{color:var(--muted);font-size:.95rem}
+.pills{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.live{font-size:.8rem;color:var(--muted);white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
+.live i{width:7px;height:7px;border-radius:50%;background:var(--ok);display:inline-block}
+.live.on i{animation:beat 2s ease-out infinite}
+.live.off{color:var(--warn)}
+.live.off i{background:var(--warn)}
+@keyframes beat{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ok) 60%,transparent)}70%{box-shadow:0 0 0 6px transparent}100%{box-shadow:0 0 0 0 transparent}}
+.progress{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+.segs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.seg{display:flex;flex-direction:column;gap:6px;min-width:0}
+.seg .track{position:relative;display:block;height:6px;border-radius:3px;background:var(--line);overflow:hidden}
+.seg.done .track{background:var(--ok)}
+.seg.now .track{background:color-mix(in srgb,var(--accent) 22%,transparent)}
+.seg.now .track::after{content:"";position:absolute;top:0;bottom:0;left:0;width:45%;border-radius:3px;background:var(--accent);animation:slide 1.6s ease-in-out infinite}
+@keyframes slide{0%{transform:translateX(-100%)}100%{transform:translateX(225%)}}
+.seg .name{display:flex;flex-wrap:wrap;gap:0 4px;align-items:baseline;font-size:.9rem;color:var(--muted);white-space:nowrap}
+.seg.done .name{color:var(--ok)}
+.seg.failed .track{background:var(--warn)}
+.seg.failed .name{color:var(--warn);font-weight:700}
+.seg.skipped .track{background:repeating-linear-gradient(90deg,var(--line) 0 6px,transparent 6px 10px)}
+.seg.now .name{color:var(--accent);font-weight:700}
+.elapsed{font-variant-numeric:tabular-nums}
+.pending-title{color:var(--muted);font-weight:600}
+.progress .total{margin-top:8px;color:var(--muted);font-size:.9rem}
+@media (prefers-reduced-motion:reduce){.live.on i,.seg.now .track::after{animation:none;transform:none}}
 """
 
 
@@ -535,9 +670,50 @@ def _pager(page: int, page_count: int) -> str:
     return f'<nav class="pager">{newer}<span class="pos">{page} / {page_count} ページ</span>{older}</nav>'
 
 
+def _elapsed_text(seconds: float) -> str:
+    """経過時間の書き方（設計書001-2 §5-3）。埋める script の fmt と同じ形にする。"""
+    s = max(0, int(seconds))
+    if s >= 3600:
+        return f"{s // 3600}時間{s % 3600 // 60}分"
+    if s >= 60:
+        return f"{s // 60}分{s % 60}秒"
+    return f"{s}秒"
+
+
+_STAGES = ((ProgressStage.CAPTION, "字幕"), (ProgressStage.SUMMARY, "要約"), (ProgressStage.DOCUMENT, "文書"))
+# 終わった段階の印と、読み上げ用に添える見えない文字（設計書001-2 §5-4）
+_STEP_MARKS = {StepResult.DONE: ("✓", ""), StepResult.FAILED: ("✕", "（失敗）"), StepResult.SKIPPED: ("－", "（省略）")}
+
+
+def _stage_progress(progress: ProcessingProgress, now: datetime) -> str:
+    """処理中の1本の段階（字幕 → 要約 → 文書）と経過時間。カードの横幅いっぱいに出す。秒はページの script が進める。"""
+    def elapsed(since: datetime) -> str:
+        text = _elapsed_text((now - since).total_seconds())
+        return f'<span class="elapsed" data-since="{int(since.timestamp() * 1000)}">{text}</span>'
+
+    current = [key for key, _ in _STAGES].index(progress.stage)
+    results = (progress.caption_result, progress.summary_result)
+    segments = []
+    for i, (_, name) in enumerate(_STAGES):
+        if i < current:
+            state = results[i] if results[i] in _STEP_MARKS else StepResult.DONE
+            mark, spoken = _STEP_MARKS[state]
+            label = f'<span aria-hidden="true">{mark}</span>{name}'
+            if spoken:
+                label += f'<span class="sr">{spoken}</span>'
+        elif i == current:
+            state, label = "now", f"{name}中 {elapsed(progress.stage_started_at)}"
+        else:
+            state, label = "todo", name
+        segments.append(f'<div class="seg {state}"><span class="track"></span><span class="name">{label}</span></div>')
+    return (f'<div class="progress" role="group" aria-label="処理の段階"><div class="segs">{"".join(segments)}</div>'
+            f'<div class="total">始めてから {elapsed(progress.started_at)}</div></div>')
+
+
 def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page: int = 1, live: bool = False) -> str:
     """状態ページの HTML。live なら（自動更新あり）、埋める script を `</main>` のあとに1つ置く。
-    TODO(step 3): live のときの `<main>` の data-now・data-mark、<noscript> の読み直し、処理中のカードの下の段、題名の横の札。"""
+    1ページ目だけ、`<main>` に目印（data-mark）を付けて自動更新の対象にする。script が動かないときのために、
+    <noscript> の60秒ごとの読み直しを置く（設計書001-2 §6-2）。"""
     snap = store.status_snapshot(now, page)
     pause = snap.pause
     if pause.paused:
@@ -551,8 +727,14 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
     processing = "<p class=\"empty\">なし</p>"
     if snap.processing:
         p = snap.processing
-        meta = f'<div class="meta">{_e(p.video_id)}</div>'
-        processing = f'<div class="card">{_video_row(p, _e(p.title or p.video_id), meta)}</div>'
+        # 題名が分かるまでは「題名を取得中…」と動画 ID を出す（題名の有無は段階と別。字幕が失敗しても分かることがある）
+        if p.title:
+            title, meta = _e(p.title), ""
+        else:
+            title = '<span class="pending-title">題名を取得中…</span>'
+            meta = f'<div class="channel">{_e(p.video_id)}</div>'
+        progress = _stage_progress(snap.processing_progress, now) if snap.processing_progress else ""
+        processing = f'<div class="card">{_video_row(p, title, meta)}{progress}</div>'
 
     def completed_item(job: Job) -> str:
         record = job.processing_record or {}
@@ -585,9 +767,22 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
     failed = _with_day_headings(snap.failed, failed_item) or '<li class="empty">ありません</li>'
     pager = _pager(snap.page, snap.page_count)
     # 自動の読み直しは1ページ目だけ（古いページを見ている途中で画面が戻らないように）
-    refresh = '<meta http-equiv="refresh" content="60">' if snap.page == 1 else ""
-    refresh_note = "60秒ごとに自動で読み直します。" if snap.page == 1 else ""
-    script = f"<script>{STATUS_PAGE_SCRIPT}</script>" if live else ""
+    first_page = snap.page == 1
+    if live:
+        # 自動更新は script が行う。JavaScript が無効のときだけ、60秒ごとに / を読み直す
+        refresh = '<noscript><meta http-equiv="refresh" content="60;url=/"></noscript>' if first_page else ""
+        refresh_note = "変化があればすぐ画面が変わります。" if first_page else ""
+        badge = ('<span id="live" class="live on"><i></i><span id="live-text">自動更新</span></span>'
+                 if first_page else "")
+        pills = f'<span class="pills">{pill}{badge}</span>'
+        # 画面の入れ替えで <main> ごと新しくなるので、時刻と目印は <main> に付ける。目印は1ページ目だけ
+        main_attrs = (f' data-now="{int(now.timestamp() * 1000)}"'
+                      + (f' data-mark="{_e(snap.change_mark)}"' if first_page else ""))
+        script = f"<script>{STATUS_PAGE_SCRIPT}</script>"
+    else:
+        refresh = '<meta http-equiv="refresh" content="60">' if first_page else ""
+        refresh_note = "60秒ごとに自動で読み直します。" if first_page else ""
+        pills, main_attrs, script = pill, "", ""
 
     return f"""<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8">
@@ -595,8 +790,8 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
 {refresh}
 <title>YouTube要約ワーカー</title>
 <style>{_PAGE_CSS}</style></head>
-<body><main>
-<header class="top"><h1>YouTube要約ワーカー</h1>{pill}</header>
+<body><main{main_attrs}>
+<header class="top"><h1>YouTube要約ワーカー</h1>{pills}</header>
 {state}
 <div class="card strip">
 <div class="cell"><span class="label">待ち</span><span class="val">{snap.queued_count}本</span></div>

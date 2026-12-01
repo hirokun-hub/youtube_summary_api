@@ -1,0 +1,235 @@
+"""E2E-03（設計書001-2 変わること 3）：通信が切れても、画面が壊れずに戻る。
+
+実行環境：ローカル。一時 DB の上で本物の create_app を 127.0.0.1 で動かし、共有ブラウザの自分のタブで開く。お金はかからない。
+  .venv/bin/python -m pytest -m e2e tests/e2e/test_e2e_001_2_03_reconnect.py -s
+最後の「止め方」だけは、本物の起動口（python -m docs_worker.main）を一時 DB と偽の秘密で動かす（処理ループは待つだけで、外部は呼ばない）。
+"""
+
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+
+import pytest
+
+from docs_worker.job_store import JobStore
+from docs_worker.settings import SECRET_NAMES
+from tests.e2e._browser import BADGE_OFF, BADGE_ON, MAIN_TEXT, Browser, has_text
+from tests.e2e._status_page_server import StatusPageServer, free_port
+
+pytestmark = pytest.mark.e2e
+
+EVENTS = "/api/v1/status/events"
+TITLE_OK = 'document.title === "YouTube要約ワーカー" && document.querySelector("main h1") !== null'
+
+
+def _open_streams(origin: str, count: int) -> list:
+    streams = []
+    for _ in range(count):
+        stream = urllib.request.urlopen(f"{origin}{EVENTS}", timeout=10)
+        assert stream.readline().startswith(b"event: mark")
+        streams.append(stream)
+    return streams
+
+
+def _wait(condition, timeout: float, what: str) -> float:
+    started = time.monotonic()
+    while time.monotonic() - started < timeout:
+        if condition():
+            return time.monotonic() - started
+        time.sleep(0.1)
+    raise AssertionError(f"{timeout:.0f}秒待っても「{what}」になりませんでした")
+
+
+def test_e2e_03_reconnects_without_breaking_the_screen():
+    measured = {}
+    with StatusPageServer() as server, Browser() as browser:
+        server.complete_new("はじめからある完了")
+        server.accept()
+        job_id = server.claim()
+        server.save_caption(job_id, "止めている間に完了する動画")
+        browser.open(f"{server.origin}/")
+        browser.wait_for(BADGE_ON, 10, "題名の横が「自動更新」")
+        browser.js("(window.__e2eKeep = 1)")
+
+        # --- サーバーを止める：10秒以内に「再接続中」。最後の表示が残り、エラー画面にならない ---
+        server.stop()
+        measured["サーバーを止めてから「再接続中」まで"] = browser.wait_for(BADGE_OFF, 10, "再接続中")
+        text = browser.js(MAIN_TEXT)
+        assert "要約中" in text and "止めている間に完了する動画" in text and "はじめからある完了" in text
+        assert browser.js(TITLE_OK) is True and browser.js("window.__e2eKeep") == 1
+
+        # --- 止めている間に完了を1本書き、動かし直す：60秒以内に「自動更新」に戻り、書いた1本が一覧に出る ---
+        server.save_summary(job_id)
+        server.finish(job_id)
+        time.sleep(4)
+        assert browser.js(BADGE_OFF) is True
+        server.start()
+        measured["動かし直してから最新になるまで"] = browser.wait_for(
+            f'{BADGE_ON} && document.querySelector("ul.list").innerText.includes("止めている間に完了する動画")',
+            60, "自動更新に戻り、止めている間の完了が出る")
+        assert browser.js('document.querySelector("h2 + .empty") !== null') is True
+        assert browser.js("window.__e2eKeep") == 1, "ページそのものが読み直されました"
+
+        # --- 知らせの入口が 503（枠がいっぱい）：ページは開けて「再接続中」。枠が空いたら戻る ---
+        browser.goto("about:blank")
+        _wait(lambda: server.slots_active == 0, 5, "ブラウザの知らせの枠が戻る")
+        streams = _open_streams(server.origin, 10)
+        events_before = server.faults.requests_by_path.get(EVENTS, 0)
+        browser.goto(f"{server.origin}/")
+        browser.wait_for(BADGE_OFF, 10, "枠がいっぱいの間は「再接続中」")
+        assert browser.js(TITLE_OK) is True and "はじめからある完了" in browser.js(MAIN_TEXT)
+
+        # --- visibilitychange：待ちの間隔を飛ばして、すぐつなぎ直す ---
+        # 断られるたびに、つなぎ直しまでの間隔が 5秒 → 10秒 → 20秒 と延びる。3回断られた直後（次は20秒後）に枠を空け、
+        # ページが見える状態になった合図を出すと、20秒を待たずに戻る
+        _wait(lambda: server.faults.requests_by_path.get(EVENTS, 0) >= events_before + 3, 25, "3回断られる")
+        for stream in streams:
+            stream.close()
+        _wait(lambda: server.slots_active == 0, 5, "枠が空く")
+        assert browser.js(BADGE_OFF) is True  # 枠が空いても、次のつなぎ直しまでは「再接続中」のまま
+        browser.js('document.dispatchEvent(new Event("visibilitychange"))')
+        measured["visibilitychange から「自動更新」まで"] = browser.wait_for(BADGE_ON, 4, "すぐつなぎ直して「自動更新」")
+        assert server.faults.requests_by_path.get(EVENTS, 0) == events_before + 4
+
+        # --- 枠がいっぱいのまま待っても、間隔をあけたつなぎ直しで戻る（合図なし） ---
+        browser.goto("about:blank")
+        _wait(lambda: server.slots_active == 0, 5, "ブラウザの知らせの枠が戻る")
+        streams = _open_streams(server.origin, 10)
+        browser.goto(f"{server.origin}/")
+        browser.wait_for(BADGE_OFF, 10, "枠がいっぱいの間は「再接続中」")
+        for stream in streams:
+            stream.close()
+        measured["枠が空いてから自分で戻るまで"] = browser.wait_for(BADGE_ON, 30, "枠が空いたら自分で戻る")
+        browser.js("(window.__e2eKeep = 1)")
+
+        # --- 知らせが届いた直後の、画面の読み込みだけが失敗する（502 を1回）：前の表示のまま「再接続中」→ 次の読み直しで戻る ---
+        server.faults.fail_next = 1
+        page_before = server.faults.page_requests
+        server.complete_new("502 のあとに出る動画")
+        browser.wait_for(BADGE_OFF, 6, "画面の読み込みが失敗したら「再接続中」")
+        assert server.faults.page_requests == page_before + 1
+        assert not browser.js(has_text("502 のあとに出る動画")) and "はじめからある完了" in browser.js(MAIN_TEXT)
+        assert browser.js(TITLE_OK) is True, "エラーの表示に置き換わりました"
+        measured["502 のあと、次の読み直しで戻るまで"] = browser.wait_for(
+            f'{BADGE_ON} && {has_text("502 のあとに出る動画")}', 10, "次の読み直しで最新になり「自動更新」")
+        assert server.faults.page_requests == page_before + 2 and browser.js("window.__e2eKeep") == 1
+
+        # --- 画面の読み込みの本文が途中で止まる：10秒（＋1秒）で打ち切って「再接続中」。生存確認が届いても戻らない ---
+        server.faults.stall = True
+        page_before = server.faults.page_requests
+        # 「再接続中」になった時刻は、ページの中で記録する（ブラウザへ聞きに行く往復の時間を、測った値に混ぜない）
+        browser.js('(window.__offAt = 0, setInterval(() => { if (!window.__offAt &&'
+                   ' document.getElementById("live").className === "live off") window.__offAt = Date.now(); }, 20), true)')
+        server.complete_new("本文が止まったあとに出る動画")
+        _wait(lambda: server.faults.page_requests == page_before + 1, 5, "画面を読みに来る")
+        assert browser.js(BADGE_ON) is True  # 読んでいる間は、前の画面のまま
+        browser.wait_for("window.__offAt > 0", 13, "本文が止まったら打ち切って「再接続中」")
+        measured["本文が止まってから打ち切るまで"] = browser.js("window.__offAt") / 1000 - server.faults.last_page_request_at
+        assert 9.5 <= measured["本文が止まってから打ち切るまで"] <= 11.0, measured  # 10秒（＋1秒）以内
+        assert not browser.js(has_text("本文が止まったあとに出る動画"))
+        # 生存確認（20秒ごと）が届く間も「自動更新」に戻らない（読み直しも、止まっている間は打ち切られる）
+        observe_until = time.monotonic() + 24
+        while time.monotonic() < observe_until:
+            assert browser.js(BADGE_OFF) is True, "画面の読み込みが失敗したままなのに「自動更新」に戻りました"
+            time.sleep(0.5)
+        assert server.slots_active == 1  # 知らせのつながりは閉じていない
+        assert not browser.js(has_text("本文が止まったあとに出る動画")) and browser.js(TITLE_OK) is True
+        server.faults.stall = False
+        measured["止めるのをやめてから戻るまで"] = browser.wait_for(
+            f'{BADGE_ON} && {has_text("本文が止まったあとに出る動画")}', 45, "次の読み直しで最新になり「自動更新」")
+        assert browser.js("window.__e2eKeep") == 1
+
+        # --- 読んでいる間の次の知らせ：読み込みは同時に1本だけ。終わった直後にもう一度読み、古い画面に戻らない ---
+        time.sleep(3)
+        server.faults.max_concurrent = 0
+        server.faults.delay_next = 3.0
+        page_before = server.faults.page_requests
+        server.complete_new("遅れて届く1本目")
+        _wait(lambda: server.faults.page_requests == page_before + 1, 5, "1回目の読み込みが始まる")
+        server.complete_new("読んでいる間に完了した2本目")
+        browser.wait_for(has_text("読んでいる間に完了した2本目"), 10, "2本目まで出る")
+        assert server.faults.page_requests == page_before + 2, "読み込みの回数が違います"
+        assert server.faults.max_concurrent == 1, "画面の読み込みが並んで走りました"
+        for _ in range(8):  # 古い画面に戻らない
+            text = browser.js(MAIN_TEXT)
+            assert "読んでいる間に完了した2本目" in text and "遅れて届く1本目" in text
+            time.sleep(0.5)
+        assert server.faults.page_requests == page_before + 2
+        browser.wait_for(BADGE_ON, 3, "自動更新")
+
+    print("\n[E2E-03 実測]")
+    for label, seconds in measured.items():
+        print(f"  {label}: {seconds:.1f}秒")
+
+
+def _start_worker(tmp_path, port: int, log_path):
+    """本物の起動口を、一時 DB・偽の秘密で動かす。処理ループは長い間隔で待つだけ（外部は呼ばない）。"""
+    secrets = tmp_path / "secrets"
+    secrets.mkdir(exist_ok=True)
+    for name in SECRET_NAMES:
+        (secrets / name).write_text("7" * 40, encoding="utf-8")
+    env = dict(os.environ, WORKER_SECRETS_PATH=str(secrets), WORKER_DB_PATH=str(tmp_path / "w.db"),
+               WORKER_HOST="127.0.0.1", WORKER_PORT=str(port), STATUS_PAGE_ORIGIN=f"http://127.0.0.1:{port}",
+               PACER_INTERVAL_SECONDS="3600")
+    proc = subprocess.Popen([sys.executable, "-m", "docs_worker.main"], env=env, stdout=subprocess.DEVNULL,
+                            stderr=open(log_path, "ab"), cwd=os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1)
+            return proc
+        except Exception:
+            time.sleep(0.1)
+    proc.kill()
+    raise AssertionError("worker が起動しませんでした")
+
+
+def test_e2e_03_sigterm_stops_the_worker_cleanly_while_a_stream_is_open(tmp_path):
+    """止め方：知らせを開いたまま SIGTERM を送っても、止める処理を通り、10秒以内に、SIGKILL なしで終わる。"""
+    port = free_port()
+    origin = f"http://127.0.0.1:{port}"
+    log_path = tmp_path / "worker.log"
+    proc = _start_worker(tmp_path, port, log_path)
+    killed = False
+    try:
+        with Browser() as browser:
+            browser.open(f"{origin}/")
+            browser.wait_for(BADGE_ON, 10, "題名の横が「自動更新」")
+            extra = _open_streams(origin, 3)  # ブラウザのほかにも、知らせを開いたままにする
+
+            started = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                killed = True
+                proc.kill()
+                proc.wait(5)
+            stopped_in = time.monotonic() - started
+            log = log_path.read_text(encoding="utf-8", errors="replace")
+            assert not killed, f"10秒以内に終わらず、SIGKILL が要りました\n{log[-1500:]}"
+            assert "処理ループを止めました" in log, log[-1500:]          # ① 止める処理を通った
+            assert stopped_in < 10                                        # ② 10秒以内に終わった
+            assert proc.returncode in (-signal.SIGTERM, 0), proc.returncode  # ③ SIGKILL（-9）ではない
+            print(f"\n[E2E-03 実測] 知らせを4本開いたまま SIGTERM → {stopped_in:.2f}秒で終了（終了値 {proc.returncode}）")
+            for stream in extra:
+                stream.close()
+
+            browser.wait_for(BADGE_OFF, 10, "止まったら「再接続中」")
+            # 止まっている間に1本受け付けておく（動かし直したあと、画面が最新になることを見る）
+            JobStore(tmp_path / "w.db").add_videos([("video000001", "https://youtu.be/video000001")],
+                                                   datetime.now(timezone.utc))
+            proc = _start_worker(tmp_path, port, log_path)
+            back = browser.wait_for(f'{BADGE_ON} && document.querySelector(".strip .val").textContent === "1本"',
+                                    60, "動かし直したあと「自動更新」に戻り、最新になる")
+            print(f"[E2E-03 実測] 動かし直してから「自動更新」に戻るまで {back:.1f}秒")
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()

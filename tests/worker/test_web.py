@@ -316,7 +316,7 @@ def test_web_status_page_daily_chart(client, store):
     assert 'aria-label="11月の日ごとの費用' in text
     # NOW は日本時間 11/28。選べるのは 1〜28日、29・30日は空の列
     assert text.count('name="cost-day"') == 28 and text.count("<label for=\"cd") == 28
-    assert '<input type="radio" name="cost-day" id="cd28" class="sr" checked>' in text
+    assert '<input type="radio" name="cost-day" id="cd28" class="sr" data-date="2026-11-28" checked>' in text
     assert '<span class="r r28">11/28（土） 3.6円</span>' in text  # 費用のある日
     assert '<span class="r r1">11/1（日） 0.0円</span>' in text  # 0円の日も選べる
     assert text.count('<span class="fill zero"></span>') == 27

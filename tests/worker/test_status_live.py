@@ -969,3 +969,173 @@ def test_sigterm_lets_an_intake_waiting_on_a_write_lock_finish_and_closes_stream
     assert sqlite3.connect(db).execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
     assert elapsed < 10, elapsed
     assert proc.returncode in (-signal.SIGTERM, 0, 2)
+
+
+# =====================================================================
+# step 3：ページの表示と埋める script（設計書 §5-3・§5-4・§6-2。ブラウザなし）
+# =====================================================================
+
+def _complete_many(store, count):
+    """完了を count 本作る（ページ分けの確かめ用）。"""
+    for n in range(100, 100 + count):
+        (job_id,) = [a["job_id"] for a in add(store, n).accepted]
+        store.claim_next(at(1))
+        store.save_caption(job_id, {"title": f"完了{n}", "channel_name": "c"}, at(2))
+        store.save_summary(job_id, {"summary_markdown": "x"}, {"cost_usd": 0.01, "seconds": 3}, at(3))
+        store.mark_document_creation_started(job_id, DocKind.SUMMARY, at(4))
+        store.save_document_id(job_id, f"DOC{n}", at(5))
+        store.complete(job_id, {"cost_usd": 0.01}, at(6))
+
+
+def _main_tag(html: str) -> str:
+    return re.search(r"<main[^>]*>", html).group(0)
+
+
+def _page(store, path="/", now=None, origin=ORIGIN) -> str:
+    res = TestClient(_app(store, origin=origin, clock=(lambda: now) if now else None)).get(path)
+    assert res.status_code == 200
+    return res.text
+
+
+def test_first_page_main_carries_mark_and_server_time(store):
+    add(store, 1)
+    html = _page(store)
+    tag = _main_tag(html)
+    assert f'data-mark="{store.change_mark(T0)}"' in tag
+    assert f'data-now="{int(T0.timestamp() * 1000)}"' in tag
+    assert "<body>" in html  # 目印は <body> ではなく <main> に付ける（画面の入れ替えで <main> ごと新しくなる）
+
+
+def test_first_page_has_noscript_refresh_and_no_plain_meta_refresh(store):
+    html = _page(store)
+    assert '<noscript><meta http-equiv="refresh" content="60;url=/"></noscript>' in html
+    assert html.count('http-equiv="refresh"') == 1  # script が動くときは、ページごとの読み直しをしない
+    assert "変化があればすぐ画面が変わります。" in html and "60秒ごとに自動で読み直します" not in html
+    assert '<span id="live" class="live on"><i></i><span id="live-text">自動更新</span></span>' in html
+    assert "● 動作中" in html
+
+
+def test_page_2_corrected_to_first_page_is_live_too(store):
+    """完了が20件以下のときの /?page=2 は1ページ目に補正される。そこにも目印と noscript の読み直しがある。"""
+    _complete_many(store, 3)
+    html = _page(store, "/?page=2")
+    assert "data-mark=" in _main_tag(html)
+    assert '<noscript><meta http-equiv="refresh" content="60;url=/"></noscript>' in html
+
+
+def test_real_second_page_has_no_mark_and_no_refresh(store):
+    _complete_many(store, 21)
+    html = _page(store, "/?page=2")
+    tag = _main_tag(html)
+    assert "data-mark" not in tag and "data-now=" in tag  # 時計だけ動かす。知らせにはつながない
+    assert 'http-equiv="refresh"' not in html and 'id="live"' not in html
+    assert "変化があればすぐ画面が変わります" not in html
+
+
+def test_without_origin_the_page_keeps_the_old_refresh_and_has_no_script(store):
+    html = _page(store, origin="")
+    assert '<meta http-equiv="refresh" content="60">' in html and "<noscript>" not in html
+    assert "<script" not in html and "data-mark" not in html and 'id="live"' not in html
+    assert _main_tag(html) == "<main>"
+
+
+def test_main_contains_no_script_and_the_page_has_exactly_one(store):
+    job_id = _processing_job(store)
+    store.save_caption(job_id, {"title": "t", "channel_name": "c"}, at(10))
+    html = _page(store)
+    main = html[html.index("<main"):html.index("</main>")]
+    assert "<script" not in main
+    assert html.count("<script>") == 1 and html.index("<script>") > html.index("</main>")
+    assert "</script>" not in web.STATUS_PAGE_SCRIPT
+
+
+def test_embedded_script_uses_only_text_content_and_the_two_paths():
+    script = web.STATUS_PAGE_SCRIPT
+    assert "innerHTML" not in script and "outerHTML" not in script and "insertAdjacentHTML" not in script
+    assert "document.write" not in script and "eval(" not in script
+    assert set(re.findall(r'"(/[^"]*)"', script)) == {"/", "/api/v1/status/events", "/api/v1/status/page"}
+    assert script.count("location.replace") == 1  # 自動更新が動かない端末の、60秒ごとの読み直しの代わりだけ
+
+
+def _segments(html: str) -> list[tuple[str, str]]:
+    """処理中のカードの3本のバーの（状態, 見える文字）。"""
+    found = re.findall(r'<div class="seg (\w+)"><span class="track"></span><span class="name">(.*?)</span></div>', html)
+    return [(state, re.sub(r"<[^>]+>", "", label)) for state, label in found]
+
+
+def test_processing_card_caption_stage_shows_pending_title_and_video_id(store):
+    _processing_job(store)  # 処理中にした時刻は at(5)
+    html = _page(store, now=at(46))
+    assert '<span class="pending-title">題名を取得中…</span>' in html
+    assert f'<div class="channel">{vid(1)}</div>' in html
+    assert _segments(html) == [("now", "字幕中 41秒"), ("todo", "要約"), ("todo", "文書")]
+    assert "始めてから 41秒" in re.sub(r"<[^>]+>", "", html)
+    since = int(at(5).timestamp() * 1000)
+    assert html.count(f'data-since="{since}"') == 2  # いまの段階と「始めてから」
+
+
+def test_processing_card_summary_stage(store):
+    job_id = _processing_job(store)
+    store.save_caption(job_id, {"title": "動画の題名", "channel_name": "チャンネル"}, at(29))
+    html = _page(store, now=at(70))
+    assert "題名を取得中" not in html and "動画の題名" in html and '<div class="channel">チャンネル</div>' in html
+    assert _segments(html) == [("done", "✓字幕"), ("now", "要約中 41秒"), ("todo", "文書")]
+    assert "始めてから 1分5秒" in re.sub(r"<[^>]+>", "", html)
+    assert f'data-since="{int(at(29).timestamp() * 1000)}"' in html
+
+
+def test_processing_card_document_stage(store):
+    job_id = _processing_job(store)
+    store.save_caption(job_id, {"title": "動画の題名", "channel_name": "チャンネル"}, at(10))
+    store.save_summary(job_id, {"summary_markdown": "x"}, {"cost_usd": 0.02, "seconds": 3}, at(50))
+    html = _page(store, now=at(53))
+    assert _segments(html) == [("done", "✓字幕"), ("done", "✓要約"), ("now", "文書中 3秒")]
+
+
+def test_processing_card_failure_document_shows_failed_and_skipped(store):
+    """字幕が2回失敗して失敗文書を作っている間：字幕は失敗、要約は省略。読み上げ用の文字を添える。"""
+    job_id = _processing_job(store)
+    store.record_failure(job_id, Stage.CAPTION, {"error_code": "X", "metadata": {"title": "失敗でも分かった題名"}}, at(10))
+    store.claim_next(at(100))
+    store.record_failure(job_id, Stage.CAPTION, {"error_code": "X", "metadata": {"title": "失敗でも分かった題名"}}, at(104))
+    assert store.get_job(job_id).doc_kind == DocKind.CAPTION_FAILED
+    html = _page(store, now=at(110))
+    assert _segments(html) == [("failed", "✕字幕（失敗）"), ("skipped", "－要約（省略）"), ("now", "文書中 6秒")]
+    assert '<span aria-hidden="true">✕</span>字幕<span class="sr">（失敗）</span>' in html
+    assert '<span aria-hidden="true">－</span>要約<span class="sr">（省略）</span>' in html
+    assert "失敗でも分かった題名" in html and "題名を取得中" not in html
+    assert "始めてから 10秒" in re.sub(r"<[^>]+>", "", html)
+
+
+def test_no_processing_shows_none_and_no_progress(store):
+    html = _page(store)
+    main = html[html.index("<main"):html.index("</main>")]
+    assert '<p class="empty">なし</p>' in main and 'class="progress"' not in main and "data-since" not in main
+
+
+@pytest.mark.parametrize("seconds, text", [
+    (0, "0秒"), (41, "41秒"), (59, "59秒"), (60, "1分0秒"), (65, "1分5秒"), (3599, "59分59秒"),
+    (3600, "1時間0分"), (3725, "1時間2分"), (-5, "0秒"),
+])
+def test_elapsed_text_forms(seconds, text):
+    assert web._elapsed_text(seconds) == text
+
+
+def test_title_with_script_and_quotes_is_escaped_in_the_processing_card(store):
+    job_id = _processing_job(store)
+    evil = '<script>window.__pwned=1</script>"><img src=x onerror="window.__pwned=2">'
+    store.save_caption(job_id, {"title": evil, "channel_name": '"><b>ch'}, at(10))
+    html = _page(store)
+    assert "window.__pwned=1</script>" not in html and "<img src=x" not in html and "<b>ch" not in html
+    assert "&lt;script&gt;window.__pwned=1&lt;/script&gt;&quot;&gt;&lt;img src=x onerror=&quot;window.__pwned=2&quot;&gt;" in html
+    assert html.count("<script>") == 1
+
+
+def test_cost_chart_radios_carry_japan_dates(store):
+    """費用のグラフの選択肢に、日本時間の日付が付く（画面を入れ替えたあと、同じ日を選び直すため）。"""
+    late = datetime(2026, 11, 30, 15, 0, 5, tzinfo=timezone.utc)  # 日本時間 12/1 00:00:05
+    html = _page(store, now=late)
+    assert re.findall(r'id="cd(\d+)" class="sr" data-date="([^"]+)"( checked)?>', html) == [("1", "2026-12-01", " checked")]
+    html = _page(store, now=T0)  # 日本時間 11/28
+    dates = re.findall(r'id="cd(\d+)" class="sr" data-date="([^"]+)"', html)
+    assert len(dates) == 28 and dates[0] == ("1", "2026-11-01") and dates[-1] == ("28", "2026-11-28")
