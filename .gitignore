@@ -29,3 +29,14 @@ data/usage/*
 
 # Claude Code (local settings)
 .claude/settings.local.json
+
+# YouTube要約ワーカーのストック（SQLite）— 運用データのため Git 管理外（.gitkeep は除外しない）
+data/worker/*
+!data/worker/.gitkeep
+
+# Playwright CLI（リポジトリ単位のブラウザ）— 認証済みプロフィールと出力は Git 管理外。cli.config.json は管理する
+.playwright/profile/
+.playwright-cli/
+
+# mobile-check の出力
+mobile-check-results/

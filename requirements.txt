@@ -3,4 +3,9 @@ uvicorn==0.35.0
 pydantic==2.9.2
 python-dotenv==1.1.1
 requests==2.32.4
-youtube-transcript-api>=1.2.0
+# バージョンを固定する理由: /summary の字幕取得は 1.2.4 の内部実装に依存している。
+# 依存を上げるときは次の3点を再検証すること。
+#   1. 通信回数（list() が2通信・transcript.fetch() が1通信）
+#   2. 例外の伝播（requests.Timeout をライブラリが飲み込まないこと）
+#   3. http_client（requests.Session）の注入口が残っていること
+youtube-transcript-api==1.2.4

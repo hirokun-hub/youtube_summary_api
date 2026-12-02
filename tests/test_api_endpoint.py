@@ -30,14 +30,23 @@ def _make_v3_api_mock(mock_get, video_response: dict, channel_response: dict | N
 
 
 def _make_transcript_mock(mock_ytt_class, language_code="ja", is_generated=False):
-    mock_ytt = mock_ytt_class.return_value
+    """YouTubeTranscriptApi.list() が字幕1本を返すようにモックする。
+
+    実装は list() で得たトラックを順に fetch() するため、テストもその形に合わせる。
+    """
     mock_fetched = MagicMock()
     mock_fetched.language_code = language_code
     mock_fetched.is_generated = is_generated
     mock_fetched.to_raw_data.return_value = [
         {"text": "こんにちは", "start": 0.0, "duration": 1.5},
     ]
-    mock_ytt.fetch.return_value = mock_fetched
+
+    track = MagicMock()
+    track.language_code = language_code
+    track.is_generated = is_generated
+    track.fetch.return_value = mock_fetched
+
+    mock_ytt_class.return_value.list.return_value = [track]
 
 
 V3_VIDEO_RESPONSE = {
@@ -135,7 +144,7 @@ def test_e4_no_transcript(mock_ytt_class, mock_get, client):
 
     _make_v3_api_mock(mock_get, V3_VIDEO_RESPONSE, V3_CHANNEL_RESPONSE)
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.side_effect = NoTranscriptFound("dQw4w9WgXcQ", ["ja", "en"], {})
+    mock_ytt.list.side_effect = NoTranscriptFound("dQw4w9WgXcQ", ["ja", "en"], {})
 
     resp = client.post(ENDPOINT, json={"url": VALID_URL})
 
@@ -186,7 +195,7 @@ def test_e6_status_field(mock_ytt_class, mock_get, client):
     assert resp_ok.json()["status"] == "ok"
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.side_effect = NoTranscriptFound("dQw4w9WgXcQ", ["ja", "en"], {})
+    mock_ytt.list.side_effect = NoTranscriptFound("dQw4w9WgXcQ", ["ja", "en"], {})
     resp_err = client.post(ENDPOINT, json={"url": VALID_URL})
     assert resp_err.json()["status"] == "error"
 

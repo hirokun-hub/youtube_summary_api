@@ -112,14 +112,23 @@ def usage_db_path(tmp_path):
 
 
 def _make_transcript_mock(mock_ytt_class, language_code="ja", is_generated=False):
-    mock_ytt = mock_ytt_class.return_value
+    """YouTubeTranscriptApi.list() が字幕1本を返すようにモックする。
+
+    実装は list() で得たトラックを順に fetch() するため、テストもその形に合わせる。
+    """
     mock_fetched = MagicMock()
     mock_fetched.language_code = language_code
     mock_fetched.is_generated = is_generated
     mock_fetched.to_raw_data.return_value = [
         {"text": "テスト", "start": 0.0, "duration": 1.0},
     ]
-    mock_ytt.fetch.return_value = mock_fetched
+
+    track = MagicMock()
+    track.language_code = language_code
+    track.is_generated = is_generated
+    track.fetch.return_value = mock_fetched
+
+    mock_ytt_class.return_value.list.return_value = [track]
 
 
 # =============================================
@@ -206,7 +215,7 @@ def test_su3_summary_http_status_always_200(
         _resp(200, V3_CHANNEL_RESPONSE),
     ]
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.side_effect = NoTranscriptFound("dQw4w9WgXcQ", ["ja", "en"], {})
+    mock_ytt.list.side_effect = NoTranscriptFound("dQw4w9WgXcQ", ["ja", "en"], {})
 
     resp = client.post(ENDPOINT, json={"url": VALID_URL})
     assert resp.status_code == 200, f"/summary は失敗時も 200 固定: {resp.status_code}"

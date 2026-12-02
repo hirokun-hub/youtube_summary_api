@@ -325,6 +325,157 @@ uvicorn main:app --host 0.0.0.0 --port 10000
 
 ---
 
+## YouTube要約ワーカー（worker）
+
+URL を受け付けてストックに貯め、1分に1本ずつ「字幕取得 → 要約（OpenAI）→ Google ドキュメント作成」を進める別の箱です（設計書 `docs/specs/001_2026-11-28_YouTube要約ワーカー.md`）。
+`docker-compose.yml` には書かず、`compose.worker.yml` を重ねて使います（api だけの起動と切り戻しを今までどおりに保つため）。
+
+| 入口 | 鍵 | 内容 |
+|---|---|---|
+| `POST https://endoke-pc.tailee48cd.ts.net:8445/api/v1/jobs` | `X-API-KEY`（1Password「YouTube Docs Worker Intake Key」） | `{"url": "..."}` か `{"urls": [...]}`。202 と `message`（例「受け付けました（待ち 3本）」） |
+| `GET https://endoke-pc.tailee48cd.ts.net:8445/api/v1/jobs?ids=a,b` | 不要 | 各1本の状態 |
+| `GET https://endoke-pc.tailee48cd.ts.net:8445/` | 不要 | 状態ページ（Tailscale の中だけ） |
+
+コンテナの入口は Windows の `127.0.0.1:18080` だけで、外へは Tailscale serve（`tailscale serve --bg --https=8445 http://127.0.0.1:18080`）が取り次ぎます。
+
+### 秘密の置き方
+
+秘密は環境変数では渡さず、Docker の file 形式の secrets で `/run/secrets/` に渡します。WSL2 の置き場所は
+`/home/hirok/.config/youtube-docs-worker/secrets/`（フォルダ 700・ファイル 600・リポの外）で、`.env` に次の1行を書きます。
+
+```bash
+WORKER_SECRETS_DIR=/home/hirok/.config/youtube-docs-worker/secrets
+```
+
+1Password（`ai-vault`）から WSL2 のファイルへは、Mac で次の形で書きます（値は画面にもログにも出ません）。
+1Password の項目名に「(」があると `op://` の参照に名前を使えないので、項目の ID で書きます。
+
+```bash
+ai-vault run --why "YouTube Docs Workerの秘密をWSL2へ置く" \
+  --env 'X=op://ai-vault/<項目ID>/<欄>' \
+  -- sh -c 'printf "%s\n__END__\n" "$X" | ssh wsl-sh "~/Development/youtube_summary_api/scripts/receive_worker_secret.sh <secrets名>"'
+```
+
+受け取り側の `scripts/receive_worker_secret.sh` は、いったん同じフォルダの一時ファイルに受け、最後の `__END__` まで届いたことと、
+値が空でない1行であることを確かめてから置き換えます。入力が空・途中で切れた・値が空のときは、既存のファイルを1バイトも変えずに失敗で終わります
+（直接 `cat >` で書くと、送る側の失敗で空のファイルになり、worker が起動を止めるため）。
+
+| secrets名 | 1Password の項目（ID） | 欄 |
+|---|---|---|
+| `intake_api_key` | YouTube Docs Worker Intake Key（`qr425gofym75gyljsptkupukzy`） | `credential` |
+| `caption_api_key` | YouTube Summary API Key (endoke-pc)（`dx7p4ic2wiqy5zxndebyy2d3hq`） | `credential` |
+| `openai_api_key` | OpenAI API Key (youtube-docs-worker)（`g2azjnlr3l7dssd7grwd25qj6e`） | `credential` |
+| `google_oauth_client_id` | Google OAuth Client (youtube-docs-worker)（`mwrb25j7w3h4mygnmeuqpncwoa`） | `client_id` |
+| `google_oauth_client_secret` | Google OAuth Client (youtube-docs-worker)（`mwrb25j7w3h4mygnmeuqpncwoa`） | `client_secret` |
+| `google_refresh_token` | Google Refresh Token (youtube-docs-worker)（`am7ede2bpnpyjghfxw6whtscfa`） | `refresh_token` |
+
+### 起動・停止
+
+全体を起動するとき（初回・PC を入れ直したときなど）と、worker だけを反映するとき（worker のコードを直したとき）で使い分けます。
+全体の起動は api のコンテナも作り直すことがあり、そのあいだ字幕 API が数秒止まります（2026-11-29 の初回反映で実測）。
+worker の直しの反映には、api に触れない `--no-deps worker` を使います。
+
+```bash
+# 全体を起動（api と worker）
+docker compose -f docker-compose.yml -f compose.worker.yml up -d --build
+
+# worker だけを反映（api は作り直さない。前後で api のコンテナ ID が同じことを確かめる）
+docker compose -f docker-compose.yml -f compose.worker.yml ps -q api            # 反映の前の ID
+docker compose -f docker-compose.yml -f compose.worker.yml up -d --build --no-deps worker
+docker compose -f docker-compose.yml -f compose.worker.yml ps -q api            # 反映の後の ID（同じであること）
+
+docker compose -f docker-compose.yml -f compose.worker.yml ps -a           # 状態
+docker compose -f docker-compose.yml -f compose.worker.yml logs -f worker  # ログ
+docker compose -f docker-compose.yml -f compose.worker.yml restart worker  # worker だけ再起動
+curl http://127.0.0.1:18080/healthz                                         # Windows/WSL2 の中から
+```
+
+ストック（SQLite）は `data/worker/worker.db` に残ります（bind mount）。再起動しても、処理中だった1本は待ちの先頭に戻って続きから進みます。
+
+### 切り戻し（worker だけを止め、api は今までどおり）
+
+1. 両方のファイルを指定して worker を止める
+   ```bash
+   docker compose -f docker-compose.yml -f compose.worker.yml stop worker
+   ```
+2. 止まったことと、api が今までどおり答えることを確かめる
+   ```bash
+   docker compose -f docker-compose.yml -f compose.worker.yml ps -a worker   # STATUS が Exited（-a が無いと止まったコンテナは出ない）
+   curl -X POST http://localhost:10000/api/v1/summary \
+     -H "Content-Type: application/json" -H "X-API-KEY: your-api-key" \
+     -d '{"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}'
+   ```
+
+**注意**：今までどおりの `docker compose up -d` / `docker compose down` は `docker-compose.yml` だけを読むので、別のファイルで起動した worker は止まりません（`down` では「孤児」の警告が出るだけ）。worker を扱うときは必ず両方のファイルを指定します。
+
+#### iPhone のショートカットを n8n に戻す
+
+送り先だけを戻すと、worker の受付の鍵（`X-API-KEY` のヘッダ）が n8n へ送られてしまいます。次のどちらかで戻します（n8n の「YouTube Transcription」は予備期間のあいだ有効のまま）。
+
+- **A（おすすめ）**：切り替える前に複製しておいた元のショートカット（n8n 宛て）を使い、切り替えた方は使わない・消す
+- **B**：切り替えたショートカットを、次の3か所とも元に戻す
+  1. 「URL の内容を取得」の宛先を n8n の Webhook に戻す
+  2. 同じアクションの「ヘッダ」から `X-API-KEY` を**消す**（残したまま n8n に送らない）
+  3. 通知の文言を元に戻す（応答の `message` は n8n の応答には無い）
+
+戻したら、そのショートカットの「URL の内容を取得」を開き、ヘッダの欄に `X-API-KEY` が無いことを目で確かめてから使います。
+
+### Google の許可が切れたとき（一時停止の理由が「Google の許可切れ」）
+
+1. Mac で許可を取り直し、新しいリフレッシュトークンを画面に出さずに 1Password へ入れる（ブラウザで Google の許可の画面が開くので、許可する）
+   ```bash
+   ai-vault run --why "YouTube Docs WorkerのGoogle許可を取り直す" \
+     --env 'GOOGLE_OAUTH_CLIENT_ID=op://ai-vault/mwrb25j7w3h4mygnmeuqpncwoa/client_id' \
+     --env 'GOOGLE_OAUTH_CLIENT_SECRET=op://ai-vault/mwrb25j7w3h4mygnmeuqpncwoa/client_secret' \
+     -- python3 scripts/obtain_google_refresh_token.py \
+   | ai-vault edit --why "YouTube Docs WorkerのGoogle許可を更新" am7ede2bpnpyjghfxw6whtscfa --set-secret refresh_token
+   ```
+   `scripts/obtain_google_refresh_token.py` は標準ライブラリだけで動き、127.0.0.1 で受ける形と PKCE を使い、`drive.file` だけを求めます。リフレッシュトークンだけを標準出力に出し、案内は標準エラーに出します。
+2. WSL2 の `google_refresh_token` を置き換え、**置き換えに成功したときだけ** worker を再起動する。
+   起動時の確かめで一時停止が解け、待ちに戻していた1本から自動で再開する
+   ```bash
+   ai-vault run --why "YouTube Docs Workerの新しいGoogle許可をWSL2へ置く" \
+     --env 'X=op://ai-vault/am7ede2bpnpyjghfxw6whtscfa/refresh_token' \
+     -- sh -c 'printf "%s\n__END__\n" "$X" | ssh wsl-sh "~/Development/youtube_summary_api/scripts/receive_worker_secret.sh google_refresh_token"' \
+   && ssh wsl-sh 'cd ~/Development/youtube_summary_api && docker compose -f docker-compose.yml -f compose.worker.yml restart worker'
+   ```
+   置き換えに失敗したとき（「何も届きませんでした」「受信が途中で終わりました」など）は、既存のファイルはそのままで、worker も再起動しない。
+   1 の 1Password の更新が済んでいるかを確かめてから、2 をやり直す
+3. 状態ページ（`https://endoke-pc.tailee48cd.ts.net:8445/`）で「動作中」に戻ったことを確かめる
+
+### ドキュメントの公開の札（動画 ID）
+
+worker が作るドキュメントには、どのアプリ（ユーザーの `gws` など）からも読める**公開の札**（Drive の `properties`）`video_id` が付きます。
+値は11文字の動画 ID だけです（設計書 `docs/specs/001-1_2026-11-30_動画IDで探せるドキュメント.md`）。
+公開の札を付ける前に worker が作った文書にも、あとから足しました（下の「足し込み」。2026-11-30 に、worker の DB で文書 ID のある65本すべてに札が付いたことを確かめた）。
+見えない札（`appProperties` の `video_id`・`job_id`）は worker 専用で、`gws` からは読めません。
+
+- 動画 ID から前に作った文書を探すのは、スキル youtube-research（main ブランチの `skills/youtube-research/`。`scripts/check_existing.py`）の役目です。探し方の決まりはスキルに書きます
+  - 既知の制約（2026-11-30）：今のスキルは、「-」で始まる動画 ID（n8n 時代の文書の約1%）では、文書があっても「無い（none）」と答えることがあります。理由と直し方は設計書 001-1 の §5-2 冒頭にあります
+- 同じ動画を再び送ると、前の文書を残したまま新しい文書を作るので、同じ札の文書が何本もあることがあります
+- 失敗の文書は、名前が `【文字起こし失敗】` か `【要約失敗】` で始まります（`docs_worker/document_builder.py`）。worker の文書の名前（「タイトル ｜ チャンネル ｜ 投稿日」）には動画 ID が入りません。n8n 時代の文書には公開の札が無く、名前は「動画.YouTube_投稿日_題名_動画ID」です
+
+### 前に作った文書に公開の札を足す（足し込み）
+
+公開の札を付ける前に worker が作った文書に、あとから札を足します（2026-11-30 に61本へ足した。作るときに札が付いた文書は「済み」で飛ばす）。書くのは、worker の DB に文書 ID があり（状態は問わない）、
+見えない札の `video_id` と `job_id` が DB の同じ行と**両方**同じ文書だけです（n8n 時代の文書には見えない札が無いので書かれません）。
+足すのは公開の札 `video_id` だけで、名前・中身・見えない札・共有設定には触れません。worker の起動中に動かしてもかまいません。
+
+```bash
+# 1. 下見（何も書かない）。「書く予定／済み／飛ばした（理由）」と合計が出る
+docker compose -f docker-compose.yml -f compose.worker.yml exec -T worker python -m docs_worker.backfill_video_id_property
+
+# 2. 下見の結果を持ち主に見せ、許可を得てから書く（本番のドライブへの書き込み）
+docker compose -f docker-compose.yml -f compose.worker.yml exec -T worker python -m docs_worker.backfill_video_id_property --apply
+```
+
+- 出力のドキュメント ID は先頭4文字＋桁数だけです。終わりのコードは 0（最後まで進んだ）・1（止まった）・2（設定が足りない、または DB か jobs の表が無いので始められない。DB は読むだけで開き、作らない）
+- 書いたあとは読み直し、公開の札が付いたこと、見えない札全体とほかの公開の札が書く前と同じことを確かめます。違えば（または Google の許可切れ・OAuth クライアントが断られた `invalid_client` などなら）**その場で止まり、残りは書きません**。書いた応答が通信断・5xx で成否が分からないときも、同じ文書を読み直して決めます（読み直せなければ止まります）。理由を確かめてから動かし直します
+- 何度動かしても、済んだ分は「済み」で飛ばします。公開の札がすでに別の値の文書は書き換えずに「飛ばした（公開の札が違う）」になります
+- 反映の前に作成の結果が分からないまま（作成中・結果不明で DB に文書 ID が無い）の1本があれば、worker の照合で文書 ID が決まったあとに、もう一度 下見 → 許可 → `--apply` を行います
+
+---
+
 ## テスト
 
 ```bash
@@ -371,17 +522,25 @@ pytest tests/ -v
 │       └── youtube_search.py       # /search 用: search.list → videos.list → channels.list
 ├── tests/                           # 207 件、全モック
 ├── data/
-│   └── usage/
-│       ├── .gitkeep
-│       └── usage.db                # SQLite (WAL mode、bind mount で永続化、Git 管理外)
+│   ├── usage/
+│   │   ├── .gitkeep
+│   │   └── usage.db                # SQLite (WAL mode、bind mount で永続化、Git 管理外)
+│   └── worker/                     # YouTube要約ワーカーのストック worker.db（Git 管理外）
+├── docs_worker/                     # YouTube要約ワーカー（受付・順番係・要約・Google ドキュメント・状態ページ）
+├── scripts/
+│   └── obtain_google_refresh_token.py  # Google の許可の取り直し（worker 用）
 ├── docker/
-│   └── Dockerfile.api
+│   ├── Dockerfile.api
+│   └── Dockerfile.worker
 ├── docker-compose.yml              # 本番 (port 10000、SQLite bind mount あり)
+├── compose.worker.yml              # worker（docker-compose.yml に重ねる。127.0.0.1:18080）
+├── compose.worker-e2e.yml          # E2E-06 の残高切れ試験専用（本番と切り離した別プロジェクト）
 ├── docker-compose.override.yml     # 開発用プロファイル
 ├── compose.staging.yml             # 仮運用 (port 10001、本番並走可能)
 ├── main.py
 ├── requirements.txt
 ├── requirements-dev.txt
+├── requirements-worker.txt
 └── pytest.ini
 ```
 

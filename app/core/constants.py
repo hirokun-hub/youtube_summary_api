@@ -9,6 +9,7 @@ ERROR_RATE_LIMITED = "RATE_LIMITED"
 ERROR_CLIENT_RATE_LIMITED = "CLIENT_RATE_LIMITED"
 ERROR_METADATA_FAILED = "METADATA_FAILED"
 ERROR_INTERNAL = "INTERNAL_ERROR"
+ERROR_NETWORK_ERROR = "NETWORK_ERROR"
 # /search 用追加エラーコード
 ERROR_QUOTA_EXCEEDED = "QUOTA_EXCEEDED"
 ERROR_UNAUTHORIZED = "UNAUTHORIZED"
@@ -18,12 +19,25 @@ ERROR_UNAUTHORIZED = "UNAUTHORIZED"
 # YouTubeへの集中アクセスでブロックされるのを予防的に防ぐ。
 CLIENT_RATE_LIMIT_INTERVAL_SECONDS = 60
 
-# --- 字幕取得の言語優先順位 ---
-TRANSCRIPT_LANGUAGES = ['ja', 'en']
+# --- /summary の時間予算 ---
+# 1リクエストがYouTubeとの通信に使ってよい合計時間。
+# 呼び出し側(n8n)のHTTPタイムアウト(90秒)より必ず短くすること。これでAPIは通常の障害
+# パターンなら最大約44秒に収まり、n8nは余裕をもってAPIの返事を受け取れる。
+# 逆転すると、字幕が取れて成功してもn8nが先に諦め、Google Docsが作られない。
+REQUEST_DEADLINE_SECONDS = 30
+
+# 個々のHTTP呼び出しの上限。(接続, 応答)
+CONNECT_TIMEOUT_SECONDS = 3.05
+READ_TIMEOUT_SECONDS = 10
+
+# /summary のメタデータ取得リトライ回数（/search と分離するための専用定数）。
+# 共有の YOUTUBE_API_V3_MAX_RETRIES(=3) は /search が使うため触らない。
+SUMMARY_META_MAX_RETRIES = 1  # 4回試行 → 2回試行
 
 # --- oEmbed API ---
 OEMBED_URL_TEMPLATE = "https://www.youtube.com/oembed?url={url}&format=json"
-OEMBED_TIMEOUT_SECONDS = 10
+# 締め切り(REQUEST_DEADLINE_SECONDS)に収めるため 10 から短縮。oEmbed は /summary 専用。
+OEMBED_TIMEOUT_SECONDS = 5
 
 # --- YouTube Data API v3 ---
 YOUTUBE_API_V3_VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
@@ -84,13 +98,14 @@ YOUTUBE_CATEGORY_MAP = {
 MSG_SUCCESS = "Successfully retrieved data."
 MSG_INVALID_URL = "無効なYouTube動画URLです。有効なURL形式か確認してください。"
 MSG_VIDEO_NOT_FOUND = "YouTubeから情報を取得できませんでした。動画が存在しないか、非公開の可能性があります。"
-MSG_TRANSCRIPT_NOT_FOUND = "この動画には利用可能な文字起こしがありませんでした。"
+MSG_TRANSCRIPT_NOT_FOUND = "この動画の字幕は中身が空でした。文字起こしを取得できませんでした。"
 MSG_TRANSCRIPT_DISABLED = "この動画では字幕機能が無効化されています。"
 MSG_RATE_LIMITED = "YouTubeへのリクエストが多すぎるため、一時的に情報を取得できません。時間をおいて再度お試しください。"
 MSG_CLIENT_RATE_LIMITED = "リクエスト間隔が短すぎます。{retry_after}秒後に再試行してください。"
 MSG_QUOTA_EXCEEDED = "YouTube APIの日次クォータを超過しました。太平洋時間の午前0時（日本時間の午後5時頃）にリセットされます。"
 MSG_INTERNAL_ERROR = "内部処理中に予期せぬエラーが発生しました。"
 MSG_METADATA_FAILED = "メタデータの取得に失敗しましたが、字幕は正常に取得できました。"
+MSG_NETWORK_ERROR = "YouTubeへの接続に失敗しました。ネットワーク障害の可能性があります。"
 
 # --- /search 用メッセージ ---
 # /search は AI エージェント / LLM Tool 消費前提のため、レスポンスの message 本文は
@@ -131,4 +146,5 @@ ERROR_CODE_TO_MESSAGE = {
     ERROR_RATE_LIMITED: MSG_RATE_LIMITED,
     ERROR_METADATA_FAILED: MSG_METADATA_FAILED,
     ERROR_INTERNAL: MSG_INTERNAL_ERROR,
+    ERROR_NETWORK_ERROR: MSG_NETWORK_ERROR,
 }

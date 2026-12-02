@@ -17,10 +17,11 @@ from app.core.constants import (
     MSG_RATE_LIMITED,
     MSG_QUOTA_EXCEEDED,
     MSG_SUCCESS,
-    TRANSCRIPT_LANGUAGES,
+    REQUEST_DEADLINE_SECONDS,
 )
 from app.services.youtube import (
     ApiCallResult,
+    _Deadline,
     _build_metadata_from_youtube_api,
     _call_youtube_api_with_retry,
     _classify_api_error,
@@ -50,7 +51,7 @@ def _resp(status_code: int, payload: dict):
 @patch("app.services.youtube.YouTubeTranscriptApi")
 def test_y1_success_all_data(mock_ytt_class, mock_requests_get,
                               youtube_api_v3_video_response, youtube_api_v3_channel_response,
-                              transcript_fetched_mock):
+                              transcript_list_mock):
     """v3メタデータ成功 + transcript成功 → success=True, 全フィールドに値。"""
     mock_requests_get.side_effect = [
         _resp(200, youtube_api_v3_video_response),
@@ -58,7 +59,7 @@ def test_y1_success_all_data(mock_ytt_class, mock_requests_get,
     ]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.return_value = transcript_fetched_mock
+    mock_ytt.list.return_value = transcript_list_mock
 
     result = get_summary_data(VALID_URL)
 
@@ -91,14 +92,14 @@ def test_y1_success_all_data(mock_ytt_class, mock_requests_get,
 @patch("app.services.youtube.requests.get")
 @patch("app.services.youtube.YouTubeTranscriptApi")
 def test_y2_v3_fallback_oembed(mock_ytt_class, mock_requests_get, mock_sleep,
-                               oembed_success_json, transcript_fetched_mock):
+                               oembed_success_json, transcript_list_mock):
     """v3がリトライ枯渇してoEmbed成功 + transcript成功 → success=True。"""
     retry_resp = _resp(503, {})
     oembed_resp = _resp(200, oembed_success_json)
-    mock_requests_get.side_effect = [retry_resp, retry_resp, retry_resp, retry_resp, oembed_resp]
+    mock_requests_get.side_effect = [retry_resp, retry_resp, oembed_resp]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.return_value = transcript_fetched_mock
+    mock_ytt.list.return_value = transcript_list_mock
 
     result = get_summary_data(VALID_URL)
 
@@ -110,7 +111,7 @@ def test_y2_v3_fallback_oembed(mock_ytt_class, mock_requests_get, mock_sleep,
     assert result.upload_date is None
     assert result.duration is None
     assert result.view_count is None
-    assert mock_sleep.call_args_list == [call(1), call(2), call(4)]
+    assert mock_sleep.call_args_list == [call(1)]
 
 
 # --- Y-3: 異常系 字幕なし + メタデータ成功 ---
@@ -127,7 +128,7 @@ def test_y3_no_transcript(mock_ytt_class, mock_requests_get, youtube_api_v3_vide
     ]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.side_effect = NoTranscriptFound("dQw4w9WgXcQ", ["ja", "en"], {})
+    mock_ytt.list.side_effect = NoTranscriptFound("dQw4w9WgXcQ", ["ja", "en"], {})
 
     result = get_summary_data(VALID_URL)
 
@@ -151,7 +152,7 @@ def test_y4_video_not_found(mock_ytt_class, mock_requests_get):
     assert result.success is False
     assert result.error_code == ERROR_VIDEO_NOT_FOUND
     assert result.title is None
-    mock_ytt_class.return_value.fetch.assert_not_called()
+    mock_ytt_class.assert_not_called()
 
 
 # --- Y-5: 異常系 無効なURL ---
@@ -166,12 +167,15 @@ def test_y5_invalid_url():
     assert result.transcript is None
 
 
-# --- Y-6: 異常系 レート制限（YouTubeRequestFailed） ---
+# --- Y-6: 異常系 YouTube側のHTTPエラー（YouTubeRequestFailed） ---
 
 @patch("app.services.youtube.requests.get")
 @patch("app.services.youtube.YouTubeTranscriptApi")
-def test_y6_rate_limited(mock_ytt_class, mock_requests_get, youtube_api_v3_video_response, youtube_api_v3_channel_response):
-    """YouTubeRequestFailed → success=False, error_code=RATE_LIMITED"""
+def test_y6_youtube_request_failed(mock_ytt_class, mock_requests_get, youtube_api_v3_video_response, youtube_api_v3_channel_response):
+    """YouTubeRequestFailed（YouTube側の500/4xx）→ INTERNAL_ERROR。
+
+    「待てば直る制限」ではないので RATE_LIMITED にはしない（本当の制限は RequestBlocked / IpBlocked）。
+    """
     from youtube_transcript_api import YouTubeRequestFailed
 
     mock_requests_get.side_effect = [
@@ -181,13 +185,12 @@ def test_y6_rate_limited(mock_ytt_class, mock_requests_get, youtube_api_v3_video
 
     mock_ytt = mock_ytt_class.return_value
     mock_http_error = MagicMock()
-    mock_ytt.fetch.side_effect = YouTubeRequestFailed("dQw4w9WgXcQ", mock_http_error)
+    mock_ytt.list.side_effect = YouTubeRequestFailed("dQw4w9WgXcQ", mock_http_error)
 
     result = get_summary_data(VALID_URL)
 
     assert result.success is False
-    assert result.error_code == ERROR_RATE_LIMITED
-    assert result.message == MSG_RATE_LIMITED
+    assert result.error_code == ERROR_INTERNAL
 
 
 # --- Y-7: 異常系 予期せぬエラー ---
@@ -202,7 +205,7 @@ def test_y7_internal_error(mock_ytt_class, mock_requests_get, youtube_api_v3_vid
     ]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.side_effect = RuntimeError("unexpected")
+    mock_ytt.list.side_effect = RuntimeError("unexpected")
 
     result = get_summary_data(VALID_URL)
 
@@ -216,7 +219,7 @@ def test_y7_internal_error(mock_ytt_class, mock_requests_get, youtube_api_v3_vid
 @patch("app.services.youtube.YouTubeTranscriptApi")
 def test_y8_missing_optional_fields(mock_ytt_class, mock_requests_get,
                                      youtube_api_v3_video_response, youtube_api_v3_channel_response,
-                                     transcript_fetched_mock):
+                                     transcript_list_mock):
     """v3成功だが likeCount欠損 + hiddenSubscriberCount=true → 該当フィールドがnull。"""
     video_resp = {**youtube_api_v3_video_response}
     video_item = {**video_resp["items"][0]}
@@ -237,7 +240,7 @@ def test_y8_missing_optional_fields(mock_ytt_class, mock_requests_get,
     ]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.return_value = transcript_fetched_mock
+    mock_ytt.list.return_value = transcript_list_mock
 
     result = get_summary_data(VALID_URL)
 
@@ -252,7 +255,7 @@ def test_y8_missing_optional_fields(mock_ytt_class, mock_requests_get,
 @patch("app.services.youtube.requests.get")
 @patch("app.services.youtube.YouTubeTranscriptApi")
 def test_y9_transcript_metadata(mock_ytt_class, mock_requests_get,
-                                 youtube_api_v3_video_response, youtube_api_v3_channel_response, transcript_fetched_mock):
+                                 youtube_api_v3_video_response, youtube_api_v3_channel_response, transcript_list_mock):
     """FetchedTranscript.language_code と FetchedTranscript.is_generated が正しく設定される"""
     mock_requests_get.side_effect = [
         _resp(200, youtube_api_v3_video_response),
@@ -260,7 +263,7 @@ def test_y9_transcript_metadata(mock_ytt_class, mock_requests_get,
     ]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.return_value = transcript_fetched_mock
+    mock_ytt.list.return_value = transcript_list_mock
 
     result = get_summary_data(VALID_URL)
 
@@ -274,20 +277,20 @@ def test_y9_transcript_metadata(mock_ytt_class, mock_requests_get,
 @patch("app.services.youtube.requests.get")
 @patch("app.services.youtube.YouTubeTranscriptApi")
 def test_y10_metadata_failed(mock_ytt_class, mock_requests_get, mock_sleep,
-                              oembed_success_json, transcript_fetched_mock):
+                              oembed_success_json, transcript_list_mock):
     """v3失敗 + oEmbed成功 + transcript成功 → error_code=METADATA_FAILED。"""
     retry_resp = _resp(503, {})
     oembed_resp = _resp(200, oembed_success_json)
-    mock_requests_get.side_effect = [retry_resp, retry_resp, retry_resp, retry_resp, oembed_resp]
+    mock_requests_get.side_effect = [retry_resp, retry_resp, oembed_resp]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.return_value = transcript_fetched_mock
+    mock_ytt.list.return_value = transcript_list_mock
 
     result = get_summary_data(VALID_URL)
 
     assert result.success is True
     assert result.error_code == ERROR_METADATA_FAILED
-    assert mock_sleep.call_args_list == [call(1), call(2), call(4)]
+    assert mock_sleep.call_args_list == [call(1)]
 
 
 # --- Y-11: transcript の後方互換性 ---
@@ -295,7 +298,7 @@ def test_y10_metadata_failed(mock_ytt_class, mock_requests_get, mock_sleep,
 @patch("app.services.youtube.requests.get")
 @patch("app.services.youtube.YouTubeTranscriptApi")
 def test_y11_transcript_format(mock_ytt_class, mock_requests_get,
-                                youtube_api_v3_video_response, youtube_api_v3_channel_response, transcript_fetched_mock):
+                                youtube_api_v3_video_response, youtube_api_v3_channel_response, transcript_list_mock):
     """transcriptフォーマットが [HH:MM:SS] テキスト のタイムスタンプ付き"""
     mock_requests_get.side_effect = [
         _resp(200, youtube_api_v3_video_response),
@@ -303,7 +306,7 @@ def test_y11_transcript_format(mock_ytt_class, mock_requests_get,
     ]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.return_value = transcript_fetched_mock
+    mock_ytt.list.return_value = transcript_list_mock
 
     result = get_summary_data(VALID_URL)
 
@@ -318,7 +321,7 @@ def test_y11_transcript_format(mock_ytt_class, mock_requests_get,
 
 @patch("app.services.youtube.requests.get")
 @patch("app.services.youtube.YouTubeTranscriptApi")
-def test_y12_v3_missing_keys(mock_ytt_class, mock_requests_get, transcript_fetched_mock):
+def test_y12_v3_missing_keys(mock_ytt_class, mock_requests_get, transcript_list_mock):
     """v3成功だがレスポンスキー欠損時はnullで返る。"""
     minimal_video_resp = {
         "items": [{
@@ -338,7 +341,7 @@ def test_y12_v3_missing_keys(mock_ytt_class, mock_requests_get, transcript_fetch
     ]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.return_value = transcript_fetched_mock
+    mock_ytt.list.return_value = transcript_list_mock
 
     result = get_summary_data(VALID_URL)
 
@@ -379,7 +382,7 @@ def test_y14_transcripts_disabled(mock_ytt_class, mock_requests_get, youtube_api
     ]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.side_effect = TranscriptsDisabled("dQw4w9WgXcQ")
+    mock_ytt.list.side_effect = TranscriptsDisabled("dQw4w9WgXcQ")
 
     result = get_summary_data(VALID_URL)
 
@@ -403,7 +406,7 @@ def test_y15_request_blocked(mock_ytt_class, mock_requests_get, youtube_api_v3_v
     ]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.side_effect = RequestBlocked("dQw4w9WgXcQ")
+    mock_ytt.list.side_effect = RequestBlocked("dQw4w9WgXcQ")
 
     result = get_summary_data(VALID_URL)
 
@@ -417,15 +420,15 @@ def test_y15_request_blocked(mock_ytt_class, mock_requests_get, youtube_api_v3_v
 @patch("app.services.youtube.time.sleep")
 @patch("app.services.youtube.requests.get")
 @patch("app.services.youtube.YouTubeTranscriptApi")
-def test_y16_oembed_timeout(mock_ytt_class, mock_requests_get, mock_sleep, transcript_fetched_mock):
+def test_y16_oembed_timeout(mock_ytt_class, mock_requests_get, mock_sleep, transcript_list_mock):
     """v3リトライ枯渇 + oEmbed タイムアウト → 字幕取得結果によるsuccess判定"""
     from requests.exceptions import Timeout
 
     retry_resp = _resp(503, {})
-    mock_requests_get.side_effect = [retry_resp, retry_resp, retry_resp, retry_resp, Timeout("Connection timed out")]
+    mock_requests_get.side_effect = [retry_resp, retry_resp, Timeout("Connection timed out")]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.return_value = transcript_fetched_mock
+    mock_ytt.list.return_value = transcript_list_mock
 
     result = get_summary_data(VALID_URL)
 
@@ -435,7 +438,7 @@ def test_y16_oembed_timeout(mock_ytt_class, mock_requests_get, mock_sleep, trans
     assert result.title is None
     assert result.channel_name is None
     assert result.transcript is not None
-    assert mock_sleep.call_args_list == [call(1), call(2), call(4)]
+    assert mock_sleep.call_args_list == [call(1)]
 
 
 # --- Y-17: video_id 正規表現の境界値テスト ---
@@ -571,7 +574,7 @@ def test_y23_retry_then_success(mock_get, mock_sleep):
 
     mock_get.side_effect = [first_response, second_response]
 
-    result = _call_youtube_api_with_retry(url, params)
+    result = _call_youtube_api_with_retry(url, params, _Deadline(REQUEST_DEADLINE_SECONDS))
 
     assert result.data == {"items": [{"id": "dQw4w9WgXcQ"}]}
     assert result.error_code is None
@@ -594,13 +597,13 @@ def test_y24_all_retries_exhausted(mock_get, mock_sleep):
     response.json.return_value = {}
     mock_get.return_value = response
 
-    result = _call_youtube_api_with_retry(url, params)
+    result = _call_youtube_api_with_retry(url, params, _Deadline(REQUEST_DEADLINE_SECONDS))
 
     assert result.data is None
     assert result.error_code is None
     assert result.is_retryable_failure is True
-    assert mock_get.call_count == 4
-    assert mock_sleep.call_args_list == [call(1), call(2), call(4)]
+    assert mock_get.call_count == 2
+    assert mock_sleep.call_args_list == [call(1)]
 
 
 # --- Y-25: 4xx はリトライしない ---
@@ -617,7 +620,7 @@ def test_y25_4xx_no_retry(mock_get, mock_sleep, youtube_api_v3_quota_error):
     response.json.return_value = youtube_api_v3_quota_error
     mock_get.return_value = response
 
-    result = _call_youtube_api_with_retry(url, params)
+    result = _call_youtube_api_with_retry(url, params, _Deadline(REQUEST_DEADLINE_SECONDS))
 
     assert result.data is None
     assert result.error_code == ERROR_RATE_LIMITED
@@ -641,7 +644,7 @@ def test_y25b_no_api_key_in_logs(mock_get, caplog, youtube_api_v3_quota_error):
     mock_get.return_value = response
 
     with caplog.at_level(logging.WARNING):
-        _call_youtube_api_with_retry(url, params)
+        _call_youtube_api_with_retry(url, params, _Deadline(REQUEST_DEADLINE_SECONDS))
 
     assert api_key not in caplog.text
     assert "key=" not in caplog.text
@@ -664,7 +667,7 @@ def test_y25c_network_error_retry_then_success(mock_get, mock_sleep):
 
     mock_get.side_effect = [ConnectionError("Connection refused"), success_response]
 
-    result = _call_youtube_api_with_retry(url, params)
+    result = _call_youtube_api_with_retry(url, params, _Deadline(REQUEST_DEADLINE_SECONDS))
 
     assert result.data == {"items": [{"id": "dQw4w9WgXcQ"}]}
     assert result.error_code is None
@@ -686,13 +689,13 @@ def test_y25d_network_error_all_retries_exhausted(mock_get, mock_sleep):
 
     mock_get.side_effect = ConnectionError("Connection refused")
 
-    result = _call_youtube_api_with_retry(url, params)
+    result = _call_youtube_api_with_retry(url, params, _Deadline(REQUEST_DEADLINE_SECONDS))
 
     assert result.data is None
     assert result.error_code is None
     assert result.is_retryable_failure is True
-    assert mock_get.call_count == 4
-    assert mock_sleep.call_args_list == [call(1), call(2), call(4)]
+    assert mock_get.call_count == 2
+    assert mock_sleep.call_args_list == [call(1)]
 
 
 # --- Y-21: categoryId の変換 ---
@@ -732,7 +735,7 @@ def test_y26_fetch_metadata_success(mock_call_api, youtube_api_v3_video_response
         ApiCallResult(data=youtube_api_v3_channel_response, error_code=None, is_retryable_failure=False),
     ]
 
-    result = _fetch_metadata_youtube_api("dQw4w9WgXcQ")
+    result = _fetch_metadata_youtube_api("dQw4w9WgXcQ", _Deadline(REQUEST_DEADLINE_SECONDS))
 
     assert result.error_code is None
     assert result.should_fallback is False
@@ -752,7 +755,7 @@ def test_y27_video_not_found(mock_call_api, youtube_api_v3_empty_response):
         is_retryable_failure=False,
     )
 
-    result = _fetch_metadata_youtube_api("dQw4w9WgXcQ")
+    result = _fetch_metadata_youtube_api("dQw4w9WgXcQ", _Deadline(REQUEST_DEADLINE_SECONDS))
 
     assert result.metadata is None
     assert result.error_code == ERROR_VIDEO_NOT_FOUND
@@ -770,7 +773,7 @@ def test_y28_quota_exceeded(mock_call_api):
         is_retryable_failure=False,
     )
 
-    result = _fetch_metadata_youtube_api("dQw4w9WgXcQ")
+    result = _fetch_metadata_youtube_api("dQw4w9WgXcQ", _Deadline(REQUEST_DEADLINE_SECONDS))
 
     assert result.metadata is None
     assert result.error_code == ERROR_RATE_LIMITED
@@ -787,7 +790,7 @@ def test_y29_channels_partial_success(mock_call_api, youtube_api_v3_video_respon
         ApiCallResult(data=None, error_code=ERROR_INTERNAL, is_retryable_failure=False),
     ]
 
-    result = _fetch_metadata_youtube_api("dQw4w9WgXcQ")
+    result = _fetch_metadata_youtube_api("dQw4w9WgXcQ", _Deadline(REQUEST_DEADLINE_SECONDS))
 
     assert result.error_code is None
     assert result.should_fallback is False
@@ -802,7 +805,7 @@ def test_y30_api_key_not_set(mock_call_api, monkeypatch):
     """YOUTUBE_API_KEY 未設定時は fail-fast で INTERNAL_ERROR を返す。"""
     monkeypatch.delenv("YOUTUBE_API_KEY", raising=False)
 
-    result = _fetch_metadata_youtube_api("dQw4w9WgXcQ")
+    result = _fetch_metadata_youtube_api("dQw4w9WgXcQ", _Deadline(REQUEST_DEADLINE_SECONDS))
 
     assert result.metadata is None
     assert result.error_code == ERROR_INTERNAL
@@ -823,7 +826,7 @@ def test_y30b_api_key_not_set_no_transcript_call(mock_ytt_class, mock_get, monke
     assert result.success is False
     assert result.error_code == ERROR_INTERNAL
     mock_get.assert_not_called()
-    mock_ytt_class.return_value.fetch.assert_not_called()
+    mock_ytt_class.assert_not_called()
 
 
 # --- Y-31: quotaExceeded の message 分岐 ---
@@ -843,7 +846,7 @@ def test_y31_quota_exceeded_message(mock_ytt_class, mock_get, youtube_api_v3_quo
     assert result.error_code == ERROR_RATE_LIMITED
     assert result.message == MSG_QUOTA_EXCEEDED
     assert mock_get.call_count == 1
-    mock_ytt_class.return_value.fetch.assert_not_called()
+    mock_ytt_class.assert_not_called()
 
 
 # --- Y-32: 5xx 枯渇 -> oEmbed フォールバック ---
@@ -856,7 +859,7 @@ def test_y32_5xx_fallback_to_oembed(
     mock_get,
     mock_sleep,
     oembed_success_json,
-    transcript_fetched_mock,
+    transcript_list_mock,
 ):
     """videos.list のリトライ枯渇後に oEmbed へフォールバックし、字幕成功なら METADATA_FAILED。"""
     retry_response = MagicMock()
@@ -868,15 +871,15 @@ def test_y32_5xx_fallback_to_oembed(
     oembed_response.json.return_value = oembed_success_json
     oembed_response.raise_for_status.return_value = None
 
-    mock_get.side_effect = [retry_response, retry_response, retry_response, retry_response, oembed_response]
+    mock_get.side_effect = [retry_response, retry_response, oembed_response]
 
     mock_ytt = mock_ytt_class.return_value
-    mock_ytt.fetch.return_value = transcript_fetched_mock
+    mock_ytt.list.return_value = transcript_list_mock
 
     result = get_summary_data(VALID_URL)
 
     assert result.success is True
     assert result.error_code == ERROR_METADATA_FAILED
     assert result.title == "テスト動画タイトル"
-    assert mock_get.call_count == 5
-    assert mock_sleep.call_args_list == [call(1), call(2), call(4)]
+    assert mock_get.call_count == 3
+    assert mock_sleep.call_args_list == [call(1)]
