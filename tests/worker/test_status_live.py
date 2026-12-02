@@ -846,7 +846,7 @@ def test_main_runs_uvicorn_with_a_graceful_shutdown_that_fits_in_the_stop_grace(
     seen = {}
     fake_app = SimpleNamespace(state=SimpleNamespace(pacer=threading.Thread(target=lambda: None),
                                                      shutting_down=threading.Event()))
-    monkeypatch.setattr(worker_main, "build", lambda settings: (None, SimpleNamespace(run_forever=lambda: None, stop=lambda: None), fake_app))
+    monkeypatch.setattr(worker_main, "build", lambda settings: (None, SimpleNamespace(run_forever=lambda: None, request_stop=lambda: None), fake_app))
     monkeypatch.setattr(worker_main._WorkerServer, "run", lambda self: seen.update(config=self.config, server=self))
     assert worker_main.main() == 0
     assert seen["config"].timeout_graceful_shutdown == worker_main.GRACEFUL_SHUTDOWN_SECONDS
@@ -1231,11 +1231,11 @@ def test_page_says_soon_when_the_interval_has_passed_and_nothing_while_idle_paus
 def test_review_high_a_job_accepted_during_shutdown_is_not_started_and_runs_once_after_restart(tmp_path):
     """High：止まり始めたあとに受け付けた1本は、起こされても始めない（外部 API は0回）。次の起動で1回だけ処理する。"""
     h = Harness(tmp_path)
-    h.runner.stop()                          # SIGTERM を受けた（_WorkerServer.handle_exit）
+    h.runner.request_stop()                  # SIGTERM を受けた（_WorkerServer.handle_exit）
     (job_id,) = h.add("aaaaaaaaaaa")         # 受信の途中だった受付が、そのあとに保存される
     h.runner.wake()
     assert h.run(0) == "idle"
-    done = threading.Thread(target=h.runner.run_forever, daemon=True)
+    done = threading.Thread(target=h.runner.run_forever, daemon=True)  # 印が立っていれば、周回を始めずに終わる
     done.start()
     done.join(3)
     assert not done.is_alive()
@@ -1314,3 +1314,65 @@ def test_review_middle_a_job_that_already_has_its_caption_does_not_wait_for_the_
     store.set_caption_next_allowed_at(at(40))
     html = client.get("/").text
     assert '<div class="card next soon" role="status">' in html and 'data-until="' not in html
+
+
+# --- 再レビュー youtube:8（f2f4b2d..d566eae）の指摘 ---
+
+def test_rereview_signal_handler_path_takes_no_lock(store):
+    """Middle 1：シグナルの受け取りから呼ぶ request_stop は、Event のロックを取らない（wake() の最中に割り込まれても固まらない）。"""
+    from docs_worker.job_runner import JobRunner
+
+    class NoTouch:
+        def __getattr__(self, name):
+            raise AssertionError(f"シグナルの受け取りの中で Event.{name} を使いました")
+
+    runner = JobRunner(store, None, None, None, 155.0)
+    real_stop, real_wake = runner._stop, runner._wake
+    runner._stop = runner._wake = NoTouch()
+    runner.request_stop()                    # ここで Event に触ると AssertionError
+    runner._stop, runner._wake = real_stop, real_wake
+    assert runner._stopping() and not real_stop.is_set()
+    # wake() がロックを持っている最中に割り込まれた形：同じスレッドでロックを持ったまま呼んでも、すぐ戻る
+    with real_wake._cond:
+        runner.request_stop()
+    add(store, 1)
+    assert runner.run_once(T0) == "idle" and store.status_snapshot(T0).queued_count == 1
+    # 待っている順番係を起こして終わらせるのは、終了処理の stop()
+    thread = threading.Thread(target=runner.run_forever, daemon=True)
+    thread.start()
+    runner.stop()
+    thread.join(3)
+    assert not thread.is_alive()
+
+
+def test_rereview_stop_during_the_duplicate_check_does_not_claim_another_job(tmp_path):
+    """Middle 2：Drive の重複の探し直しを待っている間に止まり始めたら、戻ったあとも新しい1本を取り出さない。"""
+    h = Harness(tmp_path)
+    (job_id,) = h.add("aaaaaaaaaaa")
+    h.store.claim_next(T0)
+    h.store.save_caption(job_id, OK_CAPTION.payload, T0)
+    h.store.requeue_interrupted(T0)          # 字幕を取り終えた1本が、待ちにある
+    h.runner._run_duplicate_checks = lambda now: h.runner.request_stop()  # 探し直しの応答待ちの間に SIGTERM
+    assert h.run(1) == "idle"
+    assert h.job(job_id).status == JobStatus.QUEUED and h.summarizer.calls == 0 and h.caption.calls == []
+
+
+def test_rereview_a_job_that_became_ready_during_another_job_starts_right_after_it(tmp_path):
+    """Middle 3：別の1本を処理している間に始められる時刻が来た1本は、その処理が終わったらすぐ（1秒で）次の周回になる。"""
+    h = Harness(tmp_path)
+    first, second = h.add("aaaaaaaaaaa", "bbbbbbbbbbb")
+    h.store.claim_next(T0)
+    h.store.save_caption(first, OK_CAPTION.payload, T0)
+    h.store.defer_without_counting(first, at(75), T0)        # 一時的な失敗のあと、75秒の時点まで待つ1本（字幕は取り終えている）
+    assert h.run(40) == "completed" and h.job(second).status == JobStatus.COMPLETED
+    h.clock_now = at(81)                                     # 2本目の処理が終わったのは 81秒の時点
+    assert h.runner._seconds_until_next_run(40.0) == 1.0     # 次の周回（100秒の時点）まで待たない
+    assert h.run(82) == "completed" and h.job(first).status == JobStatus.COMPLETED
+    # 待ちが無くなったら、ふだんの間隔に戻る。一時停止中は、始められる1本があっても早く起きない
+    h.clock_now = at(200)                                    # 字幕の予約（100秒の時点）も過ぎたあと
+    assert h.runner._seconds_until_next_run(200.0) == pytest.approx(60, abs=0.01)
+    h.add("ccccccccccc")
+    h.store.pause("OpenAI の残高・利用上限切れ", at(200))
+    assert h.runner._seconds_until_next_run(200.0) == pytest.approx(60, abs=0.01)
+    h.store.resume()
+    assert h.runner._seconds_until_next_run(200.0) == 1.0

@@ -53,7 +53,7 @@ class _WorkerServer(uvicorn.Server):
     def __init__(self, config: uvicorn.Config, shutting_down: threading.Event, on_exit=None):
         super().__init__(config)
         self._shutting_down = shutting_down
-        self._on_exit = on_exit  # 順番係に「新しい1本を取り出さない」と伝える（JobRunner.stop）
+        self._on_exit = on_exit  # 順番係に「新しい1本を取り出さない」と伝える（JobRunner.request_stop。ロックを取らない）
 
     def handle_exit(self, sig, frame):
         self._shutting_down.set()
@@ -124,10 +124,11 @@ def main() -> int:
 
     host = os.getenv("WORKER_HOST", "0.0.0.0")
     port = int(os.getenv("WORKER_PORT", "8080"))
-    # 処理ループの停止と待ちは、アプリの終了処理（worker_lifespan）で行う。ここの finally には置かない
+    # 止め方は2段：シグナルを受けた時点で、順番係に「新しい1本を始めない」と伝える（request_stop。印を立てるだけ）。
+    # 待っている順番係を起こして止め、終わりまで待つのは、アプリの終了処理（worker_lifespan）。ここの finally には置かない
     config = uvicorn.Config(app, host=host, port=port, log_level="info", access_log=False, server_header=False,
                             timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS)
-    _WorkerServer(config, app.state.shutting_down, on_exit=runner.stop).run()
+    _WorkerServer(config, app.state.shutting_down, on_exit=runner.request_stop).run()
     return 0
 
 

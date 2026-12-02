@@ -998,12 +998,21 @@ class JobStore:
             row = conn.execute("SELECT value FROM worker_state WHERE key = 'caption_next_allowed_at'").fetchone()
         return _dt(float(row["value"])) if row else None
 
-    def next_queued_ready_at(self, now: datetime) -> datetime | None:
-        """待ちの中で、これから始められるようになる1本のうち、いちばん早い時刻（もう始められるものは数えない）。"""
+    def seconds_until_queued_can_start(self, now: datetime) -> float | None:
+        """待ちの中で、いちばん早く始められる1本まで、あと何秒か（もう始められるなら 0）。
+
+        始められるのは、その1本の not_before と、字幕 API を次に呼んでよい時刻（字幕をまだ取っていない1本だけ）の
+        遅いほう。状態ページの「次の1本まで」と同じ決め方。待ちが無いとき・一時停止中は None。"""
         with self._read() as conn:
-            row = conn.execute("SELECT MIN(not_before) AS t FROM jobs WHERE status = ? AND not_before > ?",
-                               (JobStatus.QUEUED, _ts(now))).fetchone()
-        return _dt(float(row["t"])) if row and row["t"] is not None else None
+            if self._pause_state(conn).paused:
+                return None
+            allowed = conn.execute("SELECT value FROM worker_state WHERE key = 'caption_next_allowed_at'").fetchone()
+            row = conn.execute(
+                "SELECT MIN(MAX(not_before, CASE WHEN caption_json IS NOT NULL AND caption_json <> '' THEN 0 ELSE ? END))"
+                " AS t FROM jobs WHERE status = ?", (float(allowed["value"]) if allowed else 0.0, JobStatus.QUEUED)).fetchone()
+        if row is None or row["t"] is None:
+            return None
+        return max(0.0, float(row["t"]) - _ts(now))
 
     def set_caption_next_allowed_at(self, when: datetime) -> None:
         with self._tx() as conn:

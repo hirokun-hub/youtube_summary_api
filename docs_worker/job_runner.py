@@ -87,6 +87,7 @@ class JobRunner:
         self._caption_allowed_mono: float | None = None  # 字幕 API を次に呼んでよい時刻（止まらない時計。動いている間だけ）
         self._stop = threading.Event()
         self._wake = threading.Event()  # 受付があったら、次の周回を待たずに起きる（wake）
+        self._halt = False  # シグナルの受け取りが立てる「新しい1本を始めない」の印（request_stop）
         self._wait = wait or self._sleep  # 次の周回まで待つ（テストでは時計を進める関数を渡す）
 
     # --- 起動と停止 ---
@@ -101,7 +102,19 @@ class JobRunner:
             logger.info("一時停止中のため、起動直後に1回確かめます")
             self._force_probe = True
 
+    def request_stop(self) -> None:
+        """シグナルの受け取りの中から呼ぶ。新しい1本を始めないよう、印を立てるだけ（ロックを取らない）。
+
+        シグナルの受け取りは、受付が wake() でロックを持っている最中の同じスレッドに割り込むことがある。
+        ここで Event.set() を呼ぶと、同じロックを取り直そうとして固まるので、呼ばない。
+        待っている順番係を起こして終わらせるのは、ふつうの実行の流れ（終了処理の stop()）が行う。"""
+        self._halt = True
+
+    def _stopping(self) -> bool:
+        return self._halt or self._stop.is_set()
+
     def stop(self) -> None:
+        self._halt = True
         self._stop.set()
         self._wake.set()
 
@@ -119,7 +132,7 @@ class JobRunner:
     def run_forever(self) -> None:
         """1分ごとに1回動く。字幕 API の呼び出しの間は、少なくとも1分あける。"""
         self.startup()
-        while not self._stop.is_set():
+        while not self._stopping():
             started = self._monotonic()
             try:
                 self.run_once()
@@ -151,12 +164,13 @@ class JobRunner:
             until_allowed = None
         if until_allowed is not None and until_allowed > 0:
             wake_at = min(wake_at, mono_now + until_allowed)
-        # 待ちの1本が始められる時刻（一時的な失敗のあとの待ちなど）が先に来るときも、その時刻に起きる
-        # （状態ページの「次の1本まで あと◯秒」が0になったら、すぐ始めるため）
+        # 待ちの1本が始められる時刻（一時的な失敗のあとの待ち・字幕の予約）が先に来るときも、その時刻に起きる。
+        # もう始められる1本があれば（別の1本を処理している間に時刻が来た）、すぐ次の周回へ進む
+        # （状態ページの「次の1本まで あと◯秒」が0になったら、すぐ始めるため）。一時停止中は、確かめの間隔に任せる
         try:
-            ready_at = self._store.next_queued_ready_at(self._clock())
-            if ready_at is not None:
-                wake_at = min(wake_at, mono_now + max(0.0, (ready_at - self._clock()).total_seconds()))
+            until_start = self._store.seconds_until_queued_can_start(self._clock())
+            if until_start is not None:
+                wake_at = min(wake_at, mono_now + until_start)
         except Exception:
             logger.exception("待ちの1本が始められる時刻を読めなかったので、ふだんの間隔で次の周回へ進みます")
         return max(1.0, wake_at - mono_now)
@@ -164,7 +178,7 @@ class JobRunner:
     # --- 1回分 ---
 
     def run_once(self, now: datetime | None = None) -> str:
-        if self._stop.is_set():
+        if self._stopping():
             # 止まり始めたあとは、新しい1本を取り出さない（外部 API も呼ばない）。止まる間際に受け付けた1本は、
             # 待ちに残り、次の起動で1回だけ処理する（始めてすぐ止まると、同じ要約をもう一度頼むことになるため）
             return Result.IDLE
@@ -172,6 +186,9 @@ class JobRunner:
         self._run_duplicate_checks(now)
         # 重複の探し直し（Drive への問い合わせ）に時間がかかっても、取り出しと確かめの時刻はいまの時刻で決める
         now = self._after(now)
+        if self._stopping():
+            # 重複の探し直しを待っている間に止まり始めた。ここでも、新しい1本を取り出さない
+            return Result.IDLE
         job = self._store.claim_next(now, force_probe=self._force_probe)
         if job is None:
             # 起動直後の確かめは、止めた1本の予定（照合の時刻など）が来るまで持ち越す
@@ -293,11 +310,11 @@ class JobRunner:
             margin = max(margin, took * 2)  # 次の書き込みも同じくらいかかっても収まるように
             self._caption_margin_learned = min(margin, CAPTION_MARGIN_MAX_SECONDS)
             now = written
-            if self._stop.is_set():
+            if self._stopping():
                 break
         else:
             written = None
-        if written is None or self._stop.is_set():
+        if written is None or self._stopping():
             logger.warning("字幕 API の予約の書き込みが続けて遅いか、停止の要求があったので、この1本を後回しにします")
             self._store.defer_without_counting(job.job_id, reserved_until, self._after(now), reason="CAPTION_PACING")
             return Result.DEFERRED
