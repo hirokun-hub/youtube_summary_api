@@ -84,6 +84,7 @@ class JobRunner:
         self._caption_margin_learned = self._caption_margin  # 書き込みの遅さに合わせて延ばした余裕
         self._force_probe = False
         self._last_caption_call: float | None = None
+        self._caption_allowed_mono: float | None = None  # 字幕 API を次に呼んでよい時刻（止まらない時計。動いている間だけ）
         self._stop = threading.Event()
         self._wake = threading.Event()  # 受付があったら、次の周回を待たずに起きる（wake）
         self._wait = wait or self._sleep  # 次の周回まで待つ（テストでは時計を進める関数を渡す）
@@ -150,11 +151,23 @@ class JobRunner:
             until_allowed = None
         if until_allowed is not None and until_allowed > 0:
             wake_at = min(wake_at, mono_now + until_allowed)
+        # 待ちの1本が始められる時刻（一時的な失敗のあとの待ちなど）が先に来るときも、その時刻に起きる
+        # （状態ページの「次の1本まで あと◯秒」が0になったら、すぐ始めるため）
+        try:
+            ready_at = self._store.next_queued_ready_at(self._clock())
+            if ready_at is not None:
+                wake_at = min(wake_at, mono_now + max(0.0, (ready_at - self._clock()).total_seconds()))
+        except Exception:
+            logger.exception("待ちの1本が始められる時刻を読めなかったので、ふだんの間隔で次の周回へ進みます")
         return max(1.0, wake_at - mono_now)
 
     # --- 1回分 ---
 
     def run_once(self, now: datetime | None = None) -> str:
+        if self._stop.is_set():
+            # 止まり始めたあとは、新しい1本を取り出さない（外部 API も呼ばない）。止まる間際に受け付けた1本は、
+            # 待ちに残り、次の起動で1回だけ処理する（始めてすぐ止まると、同じ要約をもう一度頼むことになるため）
+            return Result.IDLE
         now = now or self._clock()
         self._run_duplicate_checks(now)
         # 重複の探し直し（Drive への問い合わせ）に時間がかかっても、取り出しと確かめの時刻はいまの時刻で決める
@@ -249,6 +262,15 @@ class JobRunner:
         if allowed_at and now < allowed_at:
             self._store.defer_without_counting(job.job_id, allowed_at, now, reason="CAPTION_PACING")
             return Result.DEFERRED
+        # 動いている間は、止まらない時計（monotonic）でも、前の呼び出しから1分たったことを確かめる。
+        # 壁の時計が先へ直されると、SQLite の予約だけでは1分たったように見えるため（再起動をまたぐ分は、上の予約が守る）
+        if self._caption_allowed_mono is not None:
+            short = self._caption_allowed_mono - self._monotonic()
+            if short > 0:
+                retry_at = now + timedelta(seconds=short)
+                self._store.set_caption_next_allowed_at(retry_at)
+                self._store.defer_without_counting(job.job_id, retry_at, now, reason="CAPTION_PACING")
+                return Result.DEFERRED
         # 1分の間隔は、api と同じく「要求を出した時刻」から数える（api は受け取った時点で数え始める）。
         # 呼び出しの前に、次に呼んでよい時刻を残す（応答を待つ間に止まっても間隔が失われない）
         # SQLite の書き込みが待たされても、予約した時刻が「実際に呼ぶ時刻＋1分」より前にならないようにする：
@@ -280,6 +302,7 @@ class JobRunner:
             self._store.defer_without_counting(job.job_id, reserved_until, self._after(now), reason="CAPTION_PACING")
             return Result.DEFERRED
         self._last_caption_call = self._monotonic()
+        self._caption_allowed_mono = self._last_caption_call + self._interval
         # 字幕 API を呼んだ時刻をログに残す（1分に1本を e2e で確かめるため。E2E-04）
         logger.info("字幕 API を呼びます: job_id=%s", job.job_id)
         caption = self._caption.fetch(job.video_id)
@@ -291,6 +314,8 @@ class JobRunner:
         if caption.kind == CaptionResult.WAIT:
             # api に断られた呼び出しは api の1分に数えられない。次に呼んでよい時刻は api が返した retry_after に合わせる
             retry_at = now + timedelta(seconds=caption.retry_after or 60)
+            # 断られた呼び出しは api の1分に数えられない。止まらない時計の側も、api が返した待ち時間に合わせる
+            self._caption_allowed_mono = self._monotonic() + float(caption.retry_after or 60)
             self._store.defer_caption_rate_limited(job.job_id, retry_at, now)  # 間隔と後回しを1回の書き込みで
             return Result.DEFERRED
         if caption.kind == CaptionResult.TRANSIENT:

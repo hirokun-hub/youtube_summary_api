@@ -50,12 +50,17 @@ PACER_JOIN_SECONDS = 3
 class _WorkerServer(uvicorn.Server):
     """シグナルを受けたら、uvicorn が止め始める前に、開いている知らせへ「終わる」合図を出す（web.py の shutting_down）。"""
 
-    def __init__(self, config: uvicorn.Config, shutting_down: threading.Event):
+    def __init__(self, config: uvicorn.Config, shutting_down: threading.Event, on_exit=None):
         super().__init__(config)
         self._shutting_down = shutting_down
+        self._on_exit = on_exit  # 順番係に「新しい1本を取り出さない」と伝える（JobRunner.stop）
 
     def handle_exit(self, sig, frame):
         self._shutting_down.set()
+        # 止まり始めたら、まず順番係に新しい1本を始めさせない。受信の途中の受付は、このあとも保存して 202 を返すが、
+        # その1本を始めるのは次の起動（始めてすぐ止まると、要約の結果を保存できず、次の起動で同じ要約をもう一度頼む）
+        if self._on_exit is not None:
+            self._on_exit()
         super().handle_exit(sig, frame)
 
 
@@ -122,7 +127,7 @@ def main() -> int:
     # 処理ループの停止と待ちは、アプリの終了処理（worker_lifespan）で行う。ここの finally には置かない
     config = uvicorn.Config(app, host=host, port=port, log_level="info", access_log=False, server_header=False,
                             timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS)
-    _WorkerServer(config, app.state.shutting_down).run()
+    _WorkerServer(config, app.state.shutting_down, on_exit=runner.stop).run()
     return 0
 
 

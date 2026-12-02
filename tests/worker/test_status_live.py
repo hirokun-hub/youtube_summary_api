@@ -846,7 +846,7 @@ def test_main_runs_uvicorn_with_a_graceful_shutdown_that_fits_in_the_stop_grace(
     seen = {}
     fake_app = SimpleNamespace(state=SimpleNamespace(pacer=threading.Thread(target=lambda: None),
                                                      shutting_down=threading.Event()))
-    monkeypatch.setattr(worker_main, "build", lambda settings: (None, SimpleNamespace(run_forever=lambda: None), fake_app))
+    monkeypatch.setattr(worker_main, "build", lambda settings: (None, SimpleNamespace(run_forever=lambda: None, stop=lambda: None), fake_app))
     monkeypatch.setattr(worker_main._WorkerServer, "run", lambda self: seen.update(config=self.config, server=self))
     assert worker_main.main() == 0
     assert seen["config"].timeout_graceful_shutdown == worker_main.GRACEFUL_SHUTDOWN_SECONDS
@@ -1224,3 +1224,93 @@ def test_page_says_soon_when_the_interval_has_passed_and_nothing_while_idle_paus
     store.resume()
     store.claim_next(T0)
     assert 'class="card next' not in client.get("/").text                      # 処理中の1本があれば、そのカードを出す
+
+
+# --- §5-6 の実装レビュー youtube:8（654b5f0..f2f4b2d）の指摘 ---
+
+def test_review_high_a_job_accepted_during_shutdown_is_not_started_and_runs_once_after_restart(tmp_path):
+    """High：止まり始めたあとに受け付けた1本は、起こされても始めない（外部 API は0回）。次の起動で1回だけ処理する。"""
+    h = Harness(tmp_path)
+    h.runner.stop()                          # SIGTERM を受けた（_WorkerServer.handle_exit）
+    (job_id,) = h.add("aaaaaaaaaaa")         # 受信の途中だった受付が、そのあとに保存される
+    h.runner.wake()
+    assert h.run(0) == "idle"
+    done = threading.Thread(target=h.runner.run_forever, daemon=True)
+    done.start()
+    done.join(3)
+    assert not done.is_alive()
+    assert h.caption.calls == [] and h.summarizer.calls == 0 and h.drive.create_calls == []
+    assert h.job(job_id).status == JobStatus.QUEUED
+    h.restart(5)
+    assert h.run(5) == "completed"
+    assert len(h.caption.calls) == 1 and h.summarizer.calls == 1 and len(h.drive.create_calls) == 1
+
+
+def test_review_high_signal_stops_the_pacer_first_and_intake_does_not_wake_it(store):
+    import uvicorn
+    order = []
+    flag = threading.Event()
+    server = worker_main._WorkerServer(uvicorn.Config(lambda *a: None), flag, on_exit=lambda: order.append(flag.is_set()))
+    server.handle_exit(signal.SIGTERM, None)
+    assert order == [True] and server.should_exit
+    # 止まり始めたあとの受付：保存して 202 を返すが、順番係は起こさない
+    calls = []
+    app = create_app(store, KEY, 155.0, clock=lambda: T0, on_accept=lambda: calls.append(1))
+    app.state.shutting_down.set()
+    res = TestClient(app).post("/api/v1/jobs", json={"url": V1}, headers={"x-api-key": KEY})
+    assert res.status_code == 202 and calls == []
+    assert store.status_snapshot(T0).queued_count == 1
+
+
+def test_review_middle_a_forward_clock_jump_does_not_shorten_the_caption_interval(tmp_path):
+    """Middle：壁の時計だけが65秒進んでも、実時間（止まらない時計）で60秒たつまでは字幕 API を呼ばない。"""
+    from docs_worker.job_runner import JobRunner
+    h = Harness(tmp_path)
+    mono = [0.0]
+    h.runner = JobRunner(h.store, h.caption, h.summarizer, h.drive, 155.0, clock=lambda: h.clock_now,
+                         caption_margin_seconds=0, monotonic=lambda: mono[0])
+    h.add("aaaaaaaaaaa")
+    assert h.run(0) == "completed" and len(h.caption.calls) == 1
+    (second,) = h.add("bbbbbbbbbbb")
+    mono[0] = 5.0                            # 実時間は5秒しかたっていない
+    assert h.run(65) == "deferred"           # 壁の時計は65秒進んだ（SQLite の予約は過ぎたように見える）
+    assert len(h.caption.calls) == 1
+    assert h.store.caption_next_allowed_at() == h.job(second).not_before == h.clock_now + timedelta(seconds=55)
+    mono[0] = 59.0                           # この1本が始められる時刻（壁の時計で120秒）も、まだ来ていない
+    assert h.run(119) == "idle" and len(h.caption.calls) == 1
+    mono[0] = 60.0
+    assert h.run(121) == "completed" and len(h.caption.calls) == 2
+
+
+def test_review_middle_page_counts_down_to_the_jobs_own_start_time_not_only_the_caption_interval(store):
+    """Middle：一時的な失敗のあとの待ち（その1本の開始できる時刻）が残っている間は、「まもなく」と出さない。"""
+    client = TestClient(_app(store))
+    job_id = add(store, 1).accepted[0]["job_id"]
+    store.claim_next(T0)
+    store.set_caption_next_allowed_at(at(-10))                 # 字幕 API の予約は過ぎている
+    store.defer_without_counting(job_id, at(29 * 60 + 59), T0)  # この1本は、あと 28分59秒… ではなく 29分59秒 始められない
+    html = client.get("/").text
+    until = int(at(29 * 60 + 59).timestamp() * 1000)
+    assert f'次の1本まで あと <span class="elapsed" data-until="{until}">29分59秒</span>' in html
+    assert "うまくいかなかったので、時間をあけてもう一度試します" in html and "字幕の取得は1分に1回です" not in html
+    assert 'class="card next soon"' not in html
+    # 順番係は、その時刻に起きる（次の周回の1分後まで待たせない）
+    from docs_worker.job_runner import JobRunner
+    now = [at(29 * 60 + 40)]
+    runner = JobRunner(store, None, None, None, 155.0, clock=lambda: now[0], monotonic=lambda: 0.0)
+    assert runner._seconds_until_next_run(0.0) == pytest.approx(19, abs=0.01)
+    # 字幕の予約のほうが遅ければ、予約までの残りと、字幕の理由を出す
+    store.set_caption_next_allowed_at(at(30 * 60 + 30))
+    html = client.get("/").text
+    assert f'data-until="{int(at(30 * 60 + 30).timestamp() * 1000)}">30分30秒</span>' in html and "字幕の取得は1分に1回です" in html
+
+
+def test_review_middle_a_job_that_already_has_its_caption_does_not_wait_for_the_caption_interval(store):
+    client = TestClient(_app(store))
+    job_id = add(store, 1).accepted[0]["job_id"]
+    store.claim_next(T0)
+    store.save_caption(job_id, {"title": "題名"}, T0)
+    store.requeue_interrupted(T0)                               # 再起動で待ちへ戻った（字幕は取り終えている）
+    store.set_caption_next_allowed_at(at(40))
+    html = client.get("/").text
+    assert '<div class="card next soon" role="status">' in html and 'data-until="' not in html

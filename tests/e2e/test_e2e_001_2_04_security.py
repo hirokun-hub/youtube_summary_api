@@ -49,7 +49,7 @@ def test_e2e_04_security_guards_cover_the_new_behaviour():
         text = browser.js(MAIN_TEXT)
         assert EVIL_SCRIPT in text and EVIL_IMG in text and "window.__pwned=3" in text
         assert browser.js("typeof window.__pwned") == "undefined"
-        # 画面の入れ替え（script が <main> を置き換える）を通っても動かない
+        # 画面の入れ替え（script が <main> 内の変わった箇所を更新する）を通っても動かない
         server.save_summary(job_id)
         browser.wait_for('document.querySelector("h2 + .card").innerText.includes("文書中")', 5, "画面が入れ替わる")
         server.finish(job_id)

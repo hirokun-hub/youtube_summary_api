@@ -267,6 +267,8 @@ class StatusSnapshot:
     change_mark: str = ""  # 表示と同じ読み取りで作った、今の状態の目印（設計書001-2 §5-1）
     processing_progress: ProcessingProgress | None = None  # 処理中の1本の段階。処理中が無ければ None
     caption_next_allowed_at: datetime | None = None  # 字幕 API を次に呼んでよい時刻（同じ読み取りで読む。無ければ None）
+    next_queued_ready_at: datetime | None = None  # 待ちの中で次に始まる1本が、始められる時刻（待ちが無ければ None）
+    next_queued_has_caption: bool = False  # その1本が字幕を取り終えているか（取り終えていれば、字幕 API を待たない）
 
 
 _SCHEMA = """
@@ -996,6 +998,13 @@ class JobStore:
             row = conn.execute("SELECT value FROM worker_state WHERE key = 'caption_next_allowed_at'").fetchone()
         return _dt(float(row["value"])) if row else None
 
+    def next_queued_ready_at(self, now: datetime) -> datetime | None:
+        """待ちの中で、これから始められるようになる1本のうち、いちばん早い時刻（もう始められるものは数えない）。"""
+        with self._read() as conn:
+            row = conn.execute("SELECT MIN(not_before) AS t FROM jobs WHERE status = ? AND not_before > ?",
+                               (JobStatus.QUEUED, _ts(now))).fetchone()
+        return _dt(float(row["t"])) if row and row["t"] is not None else None
+
     def set_caption_next_allowed_at(self, when: datetime) -> None:
         with self._tx() as conn:
             self._write_caption_next_allowed(conn, when)
@@ -1140,6 +1149,11 @@ class JobStore:
                 pause = self._pause_state(conn)
                 allowed = conn.execute(
                     "SELECT value FROM worker_state WHERE key = 'caption_next_allowed_at'").fetchone()
+                # 待ちの中で次に始まる1本：いま始められるものは受付順、まだのものは始められる時刻が早い順
+                next_queued = conn.execute(
+                    "SELECT not_before, (caption_json IS NOT NULL AND caption_json <> '') AS has_caption FROM jobs"
+                    " WHERE status = ? ORDER BY MAX(not_before, ?), queue_pos LIMIT 1",
+                    (JobStatus.QUEUED, _ts(now))).fetchone()
                 change_mark = self._mark_in(conn, now)  # 表示のデータと同じ読み取りで作る
             finally:
                 conn.execute("COMMIT")
@@ -1152,6 +1166,8 @@ class JobStore:
             queued_count=counts.get(JobStatus.QUEUED, 0),
             retry_wait_count=counts.get(JobStatus.RETRY_WAIT, 0),
             caption_next_allowed_at=_dt(float(allowed["value"])) if allowed else None,
+            next_queued_ready_at=_dt(float(next_queued["not_before"])) if next_queued else None,
+            next_queued_has_caption=bool(next_queued["has_caption"]) if next_queued else False,
             processing=self._to_job(processing) if processing else None,
             recent_completed=[self._to_job(r) for r in completed],
             failed=[self._to_job(r) for r in failed],

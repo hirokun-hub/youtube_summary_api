@@ -507,7 +507,8 @@ def create_app(store: JobStore, intake_api_key: str, jpy_per_usd: float,
             })
 
         result = await run_in_threadpool(store.add_videos, refs, clock())
-        if result.accepted and on_accept is not None:
+        # 止まり始めたあとは起こさない（受付は保存して 202 を返す。その1本は次の起動で処理する）
+        if result.accepted and on_accept is not None and not app.state.shutting_down.is_set():
             on_accept()
         jobs = ([{**a, "merged": False} for a in result.accepted] + [{**m, "merged": True} for m in result.merged])
         logger.info("受付: 新規=%d まとめ=%d 断り=%d 待ち=%d",
@@ -842,18 +843,24 @@ def render_status_page(store: JobStore, jpy_per_usd: float, now: datetime, page:
 
     elif snap.queued_count and not pause.paused:
         # 処理中が無く、待ちがある：次の1本が始まるまでの残りを出す（止まっているように見せない）。
-        # 残りは、字幕 API を次に呼んでよい時刻まで（順番係はその時刻に起きる）。もう過ぎていれば「まもなく」
+        # 始まるのは、その1本が始められる時刻（一時的な失敗のあとの待ちなど）と、字幕 API を次に呼んでよい時刻
+        # （字幕をまだ取っていない1本だけ）の、遅いほう。順番係はその時刻に起きる。どちらも過ぎていれば「まもなく」
+        start_at = snap.next_queued_ready_at or now
         allowed = snap.caption_next_allowed_at
-        left = (allowed - now).total_seconds() if allowed else 0.0
+        by_caption = bool(allowed and not snap.next_queued_has_caption and allowed >= start_at)
+        if by_caption:
+            start_at = allowed
+        left = (start_at - now).total_seconds()
+        why = "字幕の取得は1分に1回です" if by_caption else "うまくいかなかったので、時間をあけてもう一度試します"
         if left > 0:
-            until = int(allowed.timestamp() * 1000)
+            until = int(start_at.timestamp() * 1000)
             width = min(100.0, max(0.0, 100 - left / 0.6))
             processing = (f'<div class="card next" role="status"><div class="head">'
                           f'<span class="count">次の1本まで あと <span class="elapsed" data-until="{until}">'
                           f'{_elapsed_text(math.ceil(left))}</span></span>'
                           f'<span class="soon-text">まもなく始まります</span></div>'
                           f'<span class="track"><span class="bar" data-until="{until}" style="width:{width:.1f}%"></span></span>'
-                          f'<div class="why">字幕の取得は1分に1回です</div></div>')
+                          f'<div class="why">{why}</div></div>')
         else:
             processing = ('<div class="card next soon" role="status"><div class="head">'
                           '<span class="soon-text">まもなく始まります</span></div>'

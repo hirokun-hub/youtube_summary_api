@@ -50,10 +50,16 @@ def test_e2e_01_first_page_refreshes_by_itself():
         _pick_day(browser, "2026-11-27")
         browser.js("(window.__e2eKeep = 1)")
         # 変わっていない所は作り直さない：完了の一覧の画像と行・費用のグラフ・札は、画面が変わっても同じ要素のまま残る
-        browser.js("(window.__kept = [document.querySelector('ul.list img.thumb'), document.querySelector('ul.list li[data-key]'),"
-                   " document.querySelector('.daily'), document.getElementById('live'), document.querySelector('main')]).length")
-        kept = ("window.__kept.every(el => el && el.isConnected) && window.__kept[3] === document.getElementById('live')"
-                " && window.__kept[4] === document.querySelector('main')")
+        # はじめからある完了8件は、ジョブ ID（data-key）で行と画像を引いて、8行・8枚とも同じ要素のままかを見る
+        browser.js("(window.__kept = [document.querySelector('.daily'), document.getElementById('live'), document.querySelector('main')]).length")
+        rows = "Array.from(document.querySelectorAll('ul.list li[data-key]')).filter(li => !li.classList.contains('day'))"
+        assert browser.js(f"(window.__rows = new Map({rows}.map(li => [li.dataset.key, [li, li.querySelector('img.thumb')]]))).size") == 8
+        assert browser.js("Array.from(window.__rows.values()).every(([li, img]) => li && img && img.tagName === 'IMG')") is True
+        kept = ("window.__kept.every(el => el && el.isConnected) && window.__kept[1] === document.getElementById('live')"
+                " && window.__kept[2] === document.querySelector('main')"
+                " && Array.from(window.__rows).every(([key, [li, img]]) => {"
+                " const now = Array.from(document.querySelectorAll('ul.list li[data-key]')).find(el => el.dataset.key === key);"
+                " return now === li && now.querySelector('img.thumb') === img; })")
 
         def changed(label: str, expression: str) -> None:
             """いまの書き込みで、5秒以内に画面が変わり、スクロール・選んだ日・印・「自動更新」が残る。"""
@@ -68,18 +74,22 @@ def test_e2e_01_first_page_refreshes_by_itself():
         processing = 'document.querySelector("h2 + .card, h2 + .empty").innerText'
 
         # 待ちがあって処理中が無い間は、「次の1本まで あと◯秒」が出て、秒が減り、棒が伸びる（止まって見えない）
-        server.store.set_caption_next_allowed_at(server.now() + timedelta(seconds=30))
+        server.store.set_caption_next_allowed_at(server.now() + timedelta(seconds=14))
         server.accept()
         changed("受付", f'{waiting} === "1本" && ({processing}).includes("次の1本まで あと")')
         left = 'parseInt(document.querySelector(".next .elapsed[data-until]").textContent)'
         bar = 'parseFloat(document.querySelector(".next .bar").style.width)'
         left_before, bar_before = browser.js(left), browser.js(bar)
-        assert 20 <= left_before <= 30 and 50 <= bar_before <= 67, (left_before, bar_before)
+        assert 5 <= left_before <= 14 and 76 <= bar_before <= 92, (left_before, bar_before)
         time.sleep(3)
         assert browser.js(left) < left_before and browser.js(bar) > bar_before
-        # 呼んでよい時刻を過ぎたら、「まもなく始まります」に替わる（画面は読み直さない。script が替える）
-        server.store.set_caption_next_allowed_at(server.now() + timedelta(seconds=2))
-        browser.wait_for('document.querySelector(".next.soon") !== null', 8, "まもなく始まります")
+        # 予約はそのまま（何も書き込まない）で期限を待つ：同じカードのまま、script が「まもなく始まります」に替える。
+        # その間、画面は1回も読み直さない（サーバーが描いた「まもなく」を受け取ったのではない）
+        browser.js("(window.__nextCard = document.querySelector('.card.next')).className")
+        page_requests = server.faults.page_requests
+        browser.wait_for('document.querySelector(".next.soon") !== null', 20, "まもなく始まります")
+        assert browser.js("window.__nextCard === document.querySelector('.card.next.soon')") is True
+        assert server.faults.page_requests == page_requests, "「まもなく」に替わる間に、画面を読み直しました"
         assert "まもなく始まります" in browser.js(f"({processing})") and "あと" not in browser.js(f"({processing})")
         job_id = server.claim()
         changed("処理中にした（字幕の段階）", f'{waiting} === "0本" && ({processing}).includes("字幕中")')

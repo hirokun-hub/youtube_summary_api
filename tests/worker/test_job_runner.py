@@ -130,8 +130,9 @@ class Harness:
 
     def _runner(self):
         # 余裕0：テストの時計は書き込みの間に進まないので、60秒ちょうどの刻みで確かめられる（余裕ありは別のテストで確かめる）
+        # 止まらない時計も、テストの時計と一緒に進める（字幕 API の1分は、両方の時計で確かめるため）
         return JobRunner(self.store, self.caption, self.summarizer, self.drive, 155.0, clock=lambda: self.clock_now,
-                         caption_margin_seconds=0)
+                         caption_margin_seconds=0, monotonic=lambda: (self.clock_now - T0).total_seconds())
 
     def restart(self, t):
         """worker の再起動：同じ DB を開き直し、起動時の処理をする。"""
@@ -1540,6 +1541,7 @@ def test_jr_rereview11_a1_slow_reservation_write_rewrites_reservation(tmp_path):
 def test_jr_rereview11_a1_margin_in_production_setting(tmp_path, write_seconds, expected_call, expected_reservation):
     h = Harness(tmp_path)
     h.runner = JobRunner(h.store, h.caption, h.summarizer, h.drive, 155.0, clock=lambda: h.clock_now,
+                         monotonic=lambda: (h.clock_now - T0).total_seconds(),
                          caption_margin_seconds=1.0)
     h.add(V1)
     _slow_reservation(h, write_seconds)
@@ -1562,6 +1564,7 @@ def test_jr_rereview12_a1_slow_reservation_every_time_defers_and_moves_on(tmp_pa
     字幕を呼ばずに後回しにして次の周回へ進む。（毎回同じくらい遅いだけなら進む：rereview13 のテスト）"""
     h = Harness(tmp_path)
     h.runner = JobRunner(h.store, h.caption, h.summarizer, h.drive, 155.0, clock=lambda: h.clock_now,
+                         monotonic=lambda: (h.clock_now - T0).total_seconds(),
                          caption_margin_seconds=1.0)
     ids = h.add(V1, V2)
     writes = []
@@ -1588,6 +1591,7 @@ def test_jr_rereview12_a1_slow_reservation_every_time_defers_and_moves_on(tmp_pa
 def test_jr_rereview12_a1_stop_request_ends_rewrite_loop(tmp_path):
     h = Harness(tmp_path)
     h.runner = JobRunner(h.store, h.caption, h.summarizer, h.drive, 155.0, clock=lambda: h.clock_now,
+                         monotonic=lambda: (h.clock_now - T0).total_seconds(),
                          caption_margin_seconds=1.0)
     (job_id,) = h.add(V1)
     writes = []
@@ -1614,6 +1618,7 @@ def test_jr_rereview13_a1_always_slow_reservation_still_progresses(tmp_path):
     """(A)1：予約の書き込みが毎回2秒かかっても、2本とも処理され、字幕の呼び出しの間は60秒以上あく。"""
     h = Harness(tmp_path)
     h.runner = JobRunner(h.store, h.caption, h.summarizer, h.drive, 155.0, clock=lambda: h.clock_now,
+                         monotonic=lambda: (h.clock_now - T0).total_seconds(),
                          caption_margin_seconds=1.0)
     ids = h.add(V1, V2)
     original = h.store.set_caption_next_allowed_at
@@ -1643,6 +1648,7 @@ def test_jr_rereview13_margin_returns_to_base_after_fast_write(tmp_path):
     """1回だけ書き込みが遅くても、次に速く書けたら余裕は元（1秒）に戻り、予約は「呼んだ時刻＋61秒」になる。"""
     h = Harness(tmp_path)
     h.runner = JobRunner(h.store, h.caption, h.summarizer, h.drive, 155.0, clock=lambda: h.clock_now,
+                         monotonic=lambda: (h.clock_now - T0).total_seconds(),
                          caption_margin_seconds=1.0)
     ids = h.add(V1, V2)
     _slow_reservation(h, 2)  # 最初の1回だけ2秒
