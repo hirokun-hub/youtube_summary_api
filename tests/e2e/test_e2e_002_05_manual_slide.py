@@ -1,6 +1,7 @@
 """E2E-05（設計書002 step 3）：手順書がドライブにある。
 
 実行環境：デプロイ後（Google ドライブ）。上げた先のファイルは、ドライブにしか無いため。
+2026-12-11 に合格。そのあと、手順書を使わずに導入を済ませたので、ユーザーの決定で PDF をごみ箱へ移した（今動かすと失敗する）。
 gws（hiroaki.e@hero-arc.com のアカウント）でドライブから取り出し、pdfinfo・pdftotext（poppler）で読む。読むだけ。
   .venv/bin/python -m pytest -m e2e tests/e2e/test_e2e_002_05_manual_slide.py -s
 """
