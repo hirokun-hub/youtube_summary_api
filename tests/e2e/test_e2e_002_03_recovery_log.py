@@ -1,6 +1,6 @@
 """E2E-03（設計書002 step 1）：結果がログに残る。
 
-実行環境：デプロイ後（Windows の実機）。ログは Windows のユーザーのフォルダにできるため。
+実行環境：Windows の実機（導入の前に動かせる。導入したものは使わず、リポジトリのバッチを写して動かす）。ログは Windows のユーザーのフォルダにできるため。
 試し用の入れ物を作って消す。本番の入れ物は調べる対象に入れない。7分ほどかかる。
   .venv/bin/python -m pytest -m e2e tests/e2e/test_e2e_002_03_recovery_log.py -s
 """
@@ -70,3 +70,19 @@ def test_e2e_002_03_docker_error_text_is_not_written_to_the_log(trial):
     assert not PATH_SHAPE.search(run.text), "ログにファイルのパスがあります"
     assert not SECRET_WORDS.search(run.text), "ログに鍵らしい文字があります"
     assert trial.others_snapshot() == others
+
+
+def test_e2e_002_03_a_run_whose_log_could_not_be_written_is_not_reported_as_success(trial):
+    trial.create("running", "--restart", "unless-stopped")
+    trial.start("running")  # 起こすものが無い（ふつうなら番号 0）
+    ids = [trial.ids["running"]]
+
+    # ログのファイルを、ほかから書けないように開いたまま動かす
+    locked = trial.run_loaded(ids, "$lock = [IO.File]::Open($LogPath, 'OpenOrCreate', 'ReadWrite', 'None')")
+    assert locked["code"] == "10", "ログを書けなかったときは、番号に 10 を足す"
+
+    normal = trial.run_loaded(ids, "")
+    assert normal["code"] == "0"
+    lines = normal["log"].splitlines()
+    assert lines[0].endswith("開始") and "起こすものは無かった" in normal["log"]
+    assert lines[-1].endswith("終わり: 番号 0")

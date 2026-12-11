@@ -34,6 +34,7 @@ WRITE_RIGHTS = 0x500D0156
 _READ_ACLS = rf"""
 $paths = @('C:\Scripts') + @(Get-ChildItem -LiteralPath C:\Scripts -Force -Recurse | ForEach-Object {{ $_.FullName }})
 $paths += '{INSTALL_DIR}', '{INSTALL_DIR}\Start-FailedContainers.ps1', '{INSTALL_DIR}\Install-ContainerRecovery.ps1'
+$paths += @(Get-ChildItem -LiteralPath '{INSTALL_DIR}' -Force -Recurse | ForEach-Object {{ $_.FullName }})
 $sidType = [Security.Principal.SecurityIdentifier]
 $items = foreach ($path in $paths) {{
     $acl = Get-Acl -LiteralPath $path

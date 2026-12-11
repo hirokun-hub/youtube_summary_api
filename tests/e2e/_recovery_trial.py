@@ -10,6 +10,7 @@
 """
 
 import base64
+import json
 import random
 import secrets
 import shlex
@@ -78,7 +79,9 @@ class Trial:
         assert (done.returncode != 0) is expect_failure, f"{key} の起動の結果が想定と違います: {done.stderr.decode()}"
 
     def remove(self, key: str) -> None:
-        docker("rm", "-f", self.ids.pop(key))
+        # 消せたと分かってから控えを外す（消せなかった ID を、最後の片付けで見失わないように）
+        docker("rm", "-f", self.ids[key])
+        del self.ids[key]
 
     def state(self, key: str) -> dict[str, str]:
         fields = "{{.State.Status}}|{{.State.Restarting}}|{{.State.StartedAt}}|{{.State.Error}}"
@@ -164,6 +167,36 @@ class Trial:
         return BatchRun(result.code, text.splitlines(), text)
 
     def cleanup(self) -> None:
-        if self.ids:
-            docker("rm", "-f", *self.ids.values(), check=False)
-        wsl(f"rm -rf {self.directory}", check=False)
+        """この回に作った ID だけを消す。消しきれなかったら、テストの失敗として知らせる。"""
+        try:
+            if self.ids:
+                docker("rm", "-f", *self.ids.values(), check=False)
+                remaining = set(self.ids.values()) & set(docker("ps", "-aq", "--no-trunc").split())
+                assert not remaining, f"試し用の入れ物を消せませんでした（手で消してください）: {sorted(remaining)}"
+                self.ids.clear()
+        finally:
+            wsl(f"rm -rf {self.directory}", check=False)
+
+    def run_loaded(self, ids: list[str], prepare: str, docker_wait_seconds: int = 60) -> dict[str, str]:
+        """バッチを「. ファイル名」で読み込み、$prepare で中の値を差し替えてから動かす（同じ PowerShell の中で）。
+
+        ログは一時ファイルに書かせて、その中身と、終わりの番号・かかった秒数を返す。
+        """
+        assert ids and all(ids), "ID を渡さずに動かすと、本番の入れ物も調べてしまいます"
+        log = f"$env:TEMP\\{self.prefix}-loaded.log"
+        script = (
+            f". '{self.batch_path()}' -OnlyIds '{','.join(ids)}' -SettleSeconds 0 -DockerWaitSeconds {docker_wait_seconds}\n"
+            "if (-not $RestrictToIds) { throw '調べる入れ物が絞られていません' }\n"
+            f"$LogPath = \"{log}\"\n"
+            f"{prepare}\n"
+            "$watch = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$code = Invoke-Main\n"
+            "$seconds = $watch.Elapsed.TotalSeconds\n"
+            "Get-Variable -Name lock -ValueOnly -ErrorAction SilentlyContinue | ForEach-Object { $_.Dispose() }\n"
+            f"$text = if (Test-Path -LiteralPath \"{log}\") {{ [IO.File]::ReadAllText(\"{log}\") }} else {{ '' }}\n"
+            f"Remove-Item -LiteralPath \"{log}\" -Force -ErrorAction SilentlyContinue\n"
+            "ConvertTo-Json -Compress @{ code = \"$code\"; seconds = \"$seconds\"; log = $text }"
+        )
+        result = json.loads(powershell(script, timeout=600).strip().splitlines()[-1])
+        print(f"\n[読み込んで動かした結果 番号 {result['code']}・{float(result['seconds']):.1f}秒]\n{result['log']}")
+        return result

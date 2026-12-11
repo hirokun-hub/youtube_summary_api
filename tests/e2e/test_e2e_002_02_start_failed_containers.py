@@ -1,6 +1,6 @@
 """E2E-02（設計書002 step 1）：起動に失敗した入れ物だけが起きる。
 
-実行環境：デプロイ後（Windows の実機）。Docker Desktop と WSL2 のつなぎは、実機にしか無いため。
+実行環境：Windows の実機（導入の前に動かせる。導入したものは使わず、リポジトリのバッチを写して動かす）。Docker Desktop と WSL2 のつなぎは、実機にしか無いため。
 試し用の入れ物を作って消す。本番の入れ物は調べる対象に入れない。Windows にバッチのログができる。5分ほどかかる。
   .venv/bin/python -m pytest -m e2e tests/e2e/test_e2e_002_02_start_failed_containers.py -s
 """
@@ -95,3 +95,42 @@ def test_e2e_002_02_n8n_is_always_on_the_ignore_list():
     found = re.search(r"^\$IgnoredNames = @\(([^)]*)\)", source, flags=re.M)
     assert found, "バッチに「触らない入れ物」の一覧がありません"
     assert "'n8n-n8n-1'" in found.group(1)
+
+
+# ---- 答えが返らないときも、決めた長さで待つのをやめる（バッチを読み込んで、中の値を差し替えて動かす） ----
+
+# Docker の代わり：つなぐことはできるが、何も答えない入口
+_SILENT_DOCKER = r"""
+$pipeName = 'e2e-002-silent-' + [guid]::NewGuid().ToString('N')
+$server = New-Object IO.Pipes.NamedPipeServerStream($pipeName, [IO.Pipes.PipeDirection]::InOut, 1,
+    [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous)
+$null = $server.BeginWaitForConnection($null, $null)
+$DockerPipe = "npipe:////./pipe/$pipeName"
+"""
+# Ubuntu の代わり：いつまでも終わらない命令
+_SILENT_UBUNTU = r"""
+$WslExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$UbuntuCheck = @('-NoProfile', '-Command', 'Start-Sleep -Seconds 600')
+"""
+
+
+def _assert_gave_up(trial, result, message, limit):
+    lines = result["log"].splitlines()
+    assert result["code"] == "2"
+    assert message in result["log"]
+    assert lines[-1].endswith("終わり: 番号 2")
+    assert "起こした" not in result["log"] and "起こせなかった" not in result["log"]
+    assert trial.state("fix")["status"] == "created", "待ちきれなかったときは、docker start を1回も呼ばない"
+    assert limit <= float(result["seconds"]) <= limit + 4, f"{float(result['seconds']):.1f}秒かかりました（上限 {limit}秒）"
+
+
+def test_e2e_002_02_gives_up_on_a_silent_docker_within_the_limit(trial):
+    fix = trial.make_one_fixable()
+    result = trial.run_loaded([fix], _SILENT_DOCKER, docker_wait_seconds=8)
+    _assert_gave_up(trial, result, "Docker を待ちきれなかった", 8)
+
+
+def test_e2e_002_02_gives_up_on_a_silent_ubuntu_after_60_seconds(trial):
+    fix = trial.make_one_fixable()
+    result = trial.run_loaded([fix], _SILENT_UBUNTU)
+    _assert_gave_up(trial, result, "Ubuntu を待ちきれなかった", 60)

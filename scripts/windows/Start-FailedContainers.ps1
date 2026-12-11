@@ -7,6 +7,7 @@
 #
 # 終わりの番号：0=すべて起こせた・対象なし / 1=起こせなかった入れ物がある /
 #               2=Docker か Ubuntu を待ちきれなかった / 3=入れ物を調べられなかった
+#               ログを1行でも書けなかったときは、これに 10 を足す（10〜13）
 param(
     # ↓ここの引数は試し（e2e）のためだけのもの。タスクの登録には書かない
     [string]$OnlyIds,              # 調べる入れ物を、この ID だけに絞る（カンマ区切り）
@@ -20,6 +21,11 @@ $ErrorActionPreference = 'Stop'
 # PATH から探さない（同じ名前の別のプログラムを先に置かれても、動かさないため）
 $DockerExe = 'C:\Program Files\Docker\Docker\resources\bin\docker.exe'
 $WslExe = 'C:\Windows\System32\wsl.exe'
+$UbuntuCheck = @('-d', 'Ubuntu', '--', 'true')
+# 入れ物がつなぐファイルは Ubuntu の中にあるので、Ubuntu が答えるまで待つ。ふつうは数秒なので、最長60秒
+$UbuntuWaitSeconds = 60
+# Docker と WSL の命令1回を待つ最長。答えが返らないまま、タスクの制限時間（20分）まで止まらないように
+$CallLimitSeconds = 60
 
 # Docker の話し相手は、この PC の Docker Desktop に固定する。話し相手を変える環境変数は、このバッチの中だけで消す
 $DockerPipe = 'npipe:////./pipe/dockerDesktopLinuxEngine'
@@ -29,6 +35,8 @@ foreach ($variable in 'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_TLS_VERIFY', 'DOC
 
 # バッチはふつうの権限で動くので、ログはユーザーのフォルダに置く
 $LogPath = Join-Path $env:LOCALAPPDATA 'ContainerRecovery\recovery.log'
+$RestrictToIds = $PSBoundParameters.ContainsKey('OnlyIds')
+$script:LogFailed = $false
 
 function Initialize-Log {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LogPath) | Out-Null
@@ -44,32 +52,70 @@ function Write-Log([string]$Message) {
     try {
         Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
     } catch {
-        # ログが書けなくても、入れ物を起こすのは続ける
+        # 入れ物を起こすのは続ける。書けなかったことは、終わりの番号に出す
+        $script:LogFailed = $true
     }
+}
+
+# 引数1つを、Windows の決まり（CommandLineToArgvW）どおりに囲む。
+# 引数は1つずつ受け取って囲むだけで、入れ物の名前を埋めて命令を組み立てることはしない
+function ConvertTo-CommandLineArgument([string]$Text) {
+    if ($Text -and $Text -notmatch '[\s"]') { return $Text }
+    $escaped = ($Text -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
+# 外の命令を、制限時間つきで動かす。時間内に終わらなければ止めて、失敗として返す
+function Invoke-Tool([string]$Exe, [string[]]$Arguments, [double]$TimeoutSeconds) {
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $Exe
+    $info.Arguments = @($Arguments | ForEach-Object { ConvertTo-CommandLineArgument $_ }) -join ' '
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = New-Object Text.UTF8Encoding($false)
+    $process = [Diagnostics.Process]::Start($info)
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $null = $process.StandardError.ReadToEndAsync()  # 読み捨てる（溜まると相手が止まるため）
+    $milliseconds = [int][Math]::Ceiling([Math]::Max(0, $TimeoutSeconds) * 1000)
+    if (-not $process.WaitForExit($milliseconds)) {
+        try { $process.Kill() } catch { }
+        return [pscustomobject]@{ Ok = $false; Code = '時間切れ'; Output = @() }
+    }
+    $process.WaitForExit()  # 出力を読み終えるまで
+    $text = $stdout.Result.TrimEnd("`r", "`n")
+    $lines = if ($text) { @($text -split "`r?`n") } else { @() }
+    return [pscustomobject]@{ Ok = ($process.ExitCode -eq 0); Code = $process.ExitCode; Output = $lines }
 }
 
 # Docker の命令は、必ずこの関数から呼ぶ（話し相手の固定と、成否の確認を1か所で守る）。
 # 成否は終わりの番号で見る。出力が空かどうかでは判断しない。
 $script:LastDockerCode = 0
-function Invoke-Docker([string[]]$Arguments) {
-    $ErrorActionPreference = 'Continue'  # docker が標準エラーに書いただけで、バッチが止まらないように
-    $global:LASTEXITCODE = -1
-    $output = & $DockerExe -H $DockerPipe @Arguments 2>$null
-    $script:LastDockerCode = $global:LASTEXITCODE
-    return [pscustomobject]@{ Ok = ($global:LASTEXITCODE -eq 0); Output = @($output) }
+function Invoke-Docker([string[]]$Arguments, [double]$TimeoutSeconds = $CallLimitSeconds) {
+    $result = Invoke-Tool $DockerExe (@('-H', $DockerPipe) + $Arguments) $TimeoutSeconds
+    $script:LastDockerCode = $result.Code
+    return $result
 }
 
-function Test-Ubuntu {
-    $ErrorActionPreference = 'Continue'
-    $global:LASTEXITCODE = -1
-    & $WslExe -d Ubuntu -- true 2>$null | Out-Null
-    return ($global:LASTEXITCODE -eq 0)
+# $Try（残りの秒数を受け取り、成功なら $true）を、上限の秒数の中で繰り返す。
+# 命令1回と、次までの待ちを、どちらも残り時間の中に収める（上限を過ぎてから気づくことが無いように）
+function Wait-Until([scriptblock]$Try, [double]$LimitSeconds, [double]$IntervalSeconds) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $left = $LimitSeconds - $watch.Elapsed.TotalSeconds
+        if ($left -le 0) { return $false }
+        if (& $Try ([Math]::Min($left, $CallLimitSeconds))) { return $true }
+        $left = $LimitSeconds - $watch.Elapsed.TotalSeconds
+        if ($left -le 0) { return $false }
+        Start-Sleep -Milliseconds ([int]([Math]::Min($left, $IntervalSeconds) * 1000))
+    }
 }
 
 # 読めなかったら $null を返す
 function Get-ContainerInfo([string]$Id) {
     $format = '{{.Name}}{{println}}{{.HostConfig.RestartPolicy.Name}}{{println}}{{json .State}}'
-    $result = Invoke-Docker 'inspect', '--type', 'container', '--format', $format, $Id
+    $result = Invoke-Docker @('inspect', '--type', 'container', '--format', $format, $Id)
     if (-not $result.Ok -or $result.Output.Count -lt 3) { return $null }
     $state = $result.Output[2] | ConvertFrom-Json
     return [pscustomobject]@{
@@ -108,7 +154,7 @@ function Start-OneContainer($Container) {
     for ($attempt = 1; $attempt -le $attempts; $attempt++) {
         # つなぐ先の準備が遅れているときのために、少し間をあけてやり直す
         if ($attempt -gt 1) { Start-Sleep -Seconds 20 }
-        Invoke-Docker 'start', $Container.Id | Out-Null
+        Invoke-Docker @('start', $Container.Id) | Out-Null
         $first = Get-ContainerInfo $Container.Id
         # Docker が「うまく起動した」とみなす10秒より、少し長く待ってから確かめる
         Start-Sleep -Seconds 15
@@ -125,25 +171,19 @@ function Start-OneContainer($Container) {
 }
 
 # 終わりの番号を返す
-function Invoke-Recovery([bool]$RestrictToIds) {
+function Invoke-Recovery {
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    while (-not (Invoke-Docker 'info', '--format', '{{.ServerVersion}}').Ok) {
-        if ($watch.Elapsed.TotalSeconds -ge $DockerWaitSeconds) {
-            Write-Log "Docker を待ちきれなかった（docker の番号 $script:LastDockerCode）"
-            return 2
-        }
-        Start-Sleep -Seconds 5
+    $dockerReady = Wait-Until { param($seconds) (Invoke-Docker -Arguments @('info', '--format', '{{.ServerVersion}}') -TimeoutSeconds $seconds).Ok } $DockerWaitSeconds 5
+    if (-not $dockerReady) {
+        Write-Log "Docker を待ちきれなかった（docker の番号 $script:LastDockerCode）"
+        return 2
     }
     Write-Log "Docker が使えるようになった（$([int]$watch.Elapsed.TotalSeconds)秒）"
 
-    # 入れ物がつなぐファイルは Ubuntu の中にあるので、Ubuntu が答えるまで待つ。ふつうは数秒なので、最長60秒
-    $watch.Restart()
-    while (-not (Test-Ubuntu)) {
-        if ($watch.Elapsed.TotalSeconds -ge 60) {
-            Write-Log 'Ubuntu を待ちきれなかった'
-            return 2
-        }
-        Start-Sleep -Seconds 2
+    $ubuntuReady = Wait-Until { param($seconds) (Invoke-Tool $WslExe $UbuntuCheck $seconds).Ok } $UbuntuWaitSeconds 2
+    if (-not $ubuntuReady) {
+        Write-Log 'Ubuntu を待ちきれなかった'
+        return 2
     }
 
     Start-Sleep -Seconds $SettleSeconds
@@ -151,7 +191,7 @@ function Invoke-Recovery([bool]$RestrictToIds) {
     if ($RestrictToIds) {
         $ids = @($OnlyIds -split ',' | Where-Object { $_ })
     } else {
-        $list = Invoke-Docker 'ps', '--all', '--quiet', '--no-trunc'
+        $list = Invoke-Docker @('ps', '--all', '--quiet', '--no-trunc')
         if (-not $list.Ok) {
             Write-Log "調べられなかった（一覧を取れない。docker の番号 $script:LastDockerCode）"
             return 3
@@ -193,17 +233,22 @@ function Invoke-Recovery([bool]$RestrictToIds) {
     return 0
 }
 
-# docker の出力は UTF-8。画面が無いなどで設定できなくても、続ける
-try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { }
-
-try { Initialize-Log } catch { }
-Write-Log '開始'
-try {
-    $exitCode = Invoke-Recovery $PSBoundParameters.ContainsKey('OnlyIds')
-} catch {
-    Write-Log "調べられなかった（思わぬエラー $($_.Exception.GetType().Name)）"
-    $exitCode = 3
+function Invoke-Main {
+    try { Initialize-Log } catch { $script:LogFailed = $true }
+    Write-Log '開始'
+    try {
+        $exitCode = Invoke-Recovery
+    } catch {
+        Write-Log "調べられなかった（思わぬエラー $($_.Exception.GetType().Name)）"
+        $exitCode = 3
+    }
+    # ログが欠けた実行を、タスクの「最後の結果」で成功と見ないように、10 を足す
+    if ($script:LogFailed) { $exitCode += 10 }
+    # どの終わり方でも、最後の行に番号を書く（タスクの「最後の結果」と突き合わせるため）
+    Write-Log "終わり: 番号 $exitCode"
+    if ($script:LogFailed -and $exitCode -lt 10) { $exitCode += 10 }  # 最後の行だけを書けなかったとき
+    return $exitCode
 }
-# どの終わり方でも、最後の行に番号を書く（タスクの「最後の結果」と突き合わせるため）
-Write-Log "終わり: 番号 $exitCode"
-exit $exitCode
+
+# 「. ファイル名」で読み込んだときは、関数を用意するだけで何もしない（試しで使う）
+if ($MyInvocation.InvocationName -ne '.') { exit (Invoke-Main) }

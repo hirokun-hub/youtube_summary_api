@@ -1,8 +1,10 @@
 ﻿# 導入のスクリプト（設計書 002）。管理者として開いた PowerShell で、手順書の命令のかたまりが呼ぶ。
 #
+# 命令のかたまりが、確かめ済みの2つのファイルを staging に置いてから、staging のこのスクリプトを動かす。
 # すること：
-#   1. C:\Scripts の持ち主と権限を締める（SSH のバッチを、管理者だけが書き換えられるようにする）
-#   2. ログオンのたびに Start-FailedContainers.ps1 を「ふつうの権限」で動かすタスクを登録する
+#   1. staging の2つのファイルを、タスクが動かす場所へ置く（途中で失敗したら、2つとも前の状態に戻す）
+#   2. C:\Scripts の持ち主と権限を締める（SSH のバッチを、管理者だけが書き換えられるようにする）
+#   3. ログオンのたびに Start-FailedContainers.ps1 を「ふつうの権限」で動かすタスクを登録する
 # しないこと：Docker Desktop の設定、SSH のバッチの中身とタスク、ファイアウォール、Tailscale、n8n は触らない。
 # 2回動かしても同じ結果になる。このファイルは「UTF-8・BOM つき」で保存する。
 
@@ -10,6 +12,9 @@ $ErrorActionPreference = 'Stop'
 
 $InstallDir = 'C:\Program Files\ContainerRecovery'
 $BatchName = 'Start-FailedContainers.ps1'
+$InstallerName = 'Install-ContainerRecovery.ps1'
+$StageDir = Join-Path $InstallDir 'staging'
+$PreviousDir = Join-Path $InstallDir 'previous'
 $ScriptsDir = 'C:\Scripts'
 $BackupDir = Join-Path $InstallDir 'backup'
 $TaskName = 'Docker Failed Container Recovery'
@@ -52,6 +57,52 @@ function Test-AdminOnly([string]$Path) {
         if ([int]$rule.FileSystemRights -band $WriteRights) { return $false }
     }
     return $true
+}
+
+# ---- スクリプトを置く ----
+
+function Get-Sha([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+
+# 確かめ済みの $From から $To へ、$Names のファイルを置く。前のファイルは $Previous に控える。
+# 途中で失敗したら、すべてを置く前の状態（無かったファイルは無い状態）に戻して止まる
+function Publish-Files([string]$From, [string]$To, [string]$Previous, [string[]]$Names) {
+    New-Item -ItemType Directory -Force -Path $Previous | Out-Null
+    $before = @{}
+    foreach ($name in $Names) {
+        $target = Join-Path $To $name
+        $saved = Join-Path $Previous $name
+        $before[$name] = Get-Sha $target
+        if (Test-Path -LiteralPath $saved) { Remove-Item -LiteralPath $saved -Force }
+        if ($before[$name]) { Copy-Item -LiteralPath $target -Destination $saved }
+    }
+    try {
+        foreach ($name in $Names) {
+            Copy-Item -LiteralPath (Join-Path $From $name) -Destination (Join-Path $To $name) -Force
+            if ((Get-Sha (Join-Path $To $name)) -ne (Get-Sha (Join-Path $From $name))) { throw "$name を置けませんでした" }
+        }
+    } catch {
+        Write-Host "失敗しました: $($_.Exception.Message)" -ForegroundColor Red
+        foreach ($name in $Names) {
+            $target = Join-Path $To $name
+            if ((Get-Sha $target) -eq $before[$name]) { continue }
+            try {
+                if ($before[$name]) { Copy-Item -LiteralPath (Join-Path $Previous $name) -Destination $target -Force }
+                else { Remove-Item -LiteralPath $target -Force }
+            } catch {
+                Write-Host "$name を戻せません: $($_.Exception.Message)"
+            }
+        }
+        $different = @($Names | Where-Object { (Get-Sha (Join-Path $To $_)) -ne $before[$_] })
+        if ($different.Count -eq 0) {
+            Write-Host '置く前のファイルに戻しました'
+        } else {
+            Write-Host "戻しきれませんでした。次のファイルが違います：$($different -join ' / ')" -ForegroundColor Red
+        }
+        throw 'スクリプトを置けませんでした'
+    }
 }
 
 # ---- C:\Scripts の持ち主と権限 ----
@@ -229,22 +280,25 @@ if (-not (Test-IsAdmin)) {
     exit 1
 }
 # 手順書の命令のかたまりでも確かめているが、ここでもう一度確かめる
-if ($PSScriptRoot -ne $InstallDir -or
+if ($PSScriptRoot -ne $StageDir -or
     -not (Test-AdminOnly $InstallDir) -or
+    -not (Test-AdminOnly $StageDir) -or
     -not (Test-AdminOnly $PSCommandPath) -or
-    -not (Test-AdminOnly (Join-Path $InstallDir $BatchName))) {
+    -not (Test-AdminOnly (Join-Path $StageDir $BatchName))) {
     Write-Host '置き場所が安全ではありません。何も変えていません。' -ForegroundColor Red
     exit 1
 }
 
-$steps = @("$ScriptsDir の持ち主と権限を締める", "タスク「$TaskName」を登録する")
+$steps = @("スクリプトを $InstallDir に置く", "$ScriptsDir の持ち主と権限を締める", "タスク「$TaskName」を登録する")
 $done = 0
 try {
-    Protect-Folder $ScriptsDir $BackupDir $AdminsSid
+    Publish-Files $StageDir $InstallDir $PreviousDir @($BatchName, $InstallerName)
     $done = 1
+    Protect-Folder $ScriptsDir $BackupDir $AdminsSid
+    $done = 2
     $task = New-RecoveryTaskDefinition
     Register-ScheduledTask @task -Force | Out-Null
-    $done = 2
+    $done = 3
 } catch {
     Write-Host "失敗しました: $($_.Exception.Message)" -ForegroundColor Red
     for ($i = 0; $i -lt $steps.Count; $i++) {
