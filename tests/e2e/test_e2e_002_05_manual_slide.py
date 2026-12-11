@@ -15,7 +15,8 @@ import pytest
 
 pytestmark = pytest.mark.e2e
 
-NAME = "002_再起動後の入れ物の自動復帰_手順書.pdf"
+# 命令のかたまりを直したので、作り直した版（前の版は上書きせず、ドライブに残してある）
+NAME = "002_再起動後の入れ物の自動復帰_手順書_v2.pdf"
 WINDOWS = Path(__file__).resolve().parents[2] / "scripts" / "windows"
 CODE_PAGES = (2, 3, 4)  # 1ページ目は手順、2〜4ページ目に命令を分けて載せる（ユーザーの決定。2026-12-11）
 # 命令の枠のある場所（pt）。ページの上の2段と、下の注記を含めない
@@ -39,9 +40,15 @@ def pdf(tmp_path_factory) -> Path:
 def test_e2e_002_05_manual_is_16_by_9(pdf):
     info = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True, check=True).stdout
     pages = int(re.search(r"^Pages:\s+(\d+)", info, flags=re.M).group(1))
-    width, height = map(float, re.search(r"^Page size:\s+([\d.]+) x ([\d.]+)", info, flags=re.M).groups())
     assert pages == 1 + len(CODE_PAGES)
-    assert abs(width / height - 16 / 9) < 0.01
+    # ページごとの大きさを読む（1ページ目だけでなく、全ページが 16:9）
+    sizes = subprocess.run(
+        ["pdfinfo", "-f", "1", "-l", str(pages), str(pdf)], capture_output=True, text=True, check=True
+    ).stdout
+    found = re.findall(r"^Page\s+(\d+) size:\s+([\d.]+) x ([\d.]+)", sizes, flags=re.M)
+    assert [int(n) for n, _, _ in found] == list(range(1, pages + 1))
+    for number, width, height in found:
+        assert abs(float(width) / float(height) - 16 / 9) < 0.01, f"{number}ページ目が 16:9 ではありません"
 
 
 def test_e2e_002_05_command_block_in_the_pdf_is_exactly_the_original(pdf):

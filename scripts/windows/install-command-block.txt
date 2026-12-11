@@ -40,8 +40,9 @@ Copy-Item -LiteralPath "$src\$name" -Destination "$stage\$name" -Force
 }
 foreach ($name in $sha.Keys) {
 $file = "$stage\$name"
-$hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
-if (-not (Test-Safe $file $false) -or $hash -ne $sha[$name]) {
+$ok = Test-Safe $file $false
+if ($ok) { $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash }
+if (-not $ok -or $hash -ne $sha[$name]) {
 Write-Host '一致しません' -ForegroundColor Red
 return
 }
