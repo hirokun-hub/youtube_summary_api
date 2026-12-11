@@ -3,35 +3,50 @@ $ErrorActionPreference = 'Stop'
 $dir = 'C:\Program Files\ContainerRecovery'
 $stage = "$dir\staging"
 $src = "$env:USERPROFILE\Downloads\ContainerRecovery-install"
-$sha = @{
-'Install-ContainerRecovery.ps1' = '5BC94829C230C751ACD7B136CBC63C51F7A91019F9BDDD268BB7C522CBF8F3E3'
-'Start-FailedContainers.ps1' = 'F67382E917AF958E3E0CE1B609823B03521A85D8EF71C048FF08E97D52B19D82'
-}
+$sha = @{}
+$sha['Install-ContainerRecovery.ps1'] =
+'5BC94829C230C751ACD7B136CBC63C51F7A91019F9BDDD268BB7C522CBF8F3E3'
+$sha['Start-FailedContainers.ps1'] =
+'F67382E917AF958E3E0CE1B609823B03521A85D8EF71C048FF08E97D52B19D82'
 $ti = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 $admins = 'S-1-5-32-544', 'S-1-5-18', $ti
 function Test-Safe($path, $isFolder) {
 $item = Get-Item -LiteralPath $path -Force
-if ($item.Attributes -match 'ReparsePoint' -or $item.PSIsContainer -ne $isFolder) { return $false }
+if ($item.Attributes -match 'ReparsePoint') { return $false }
+if ($item.PSIsContainer -ne $isFolder) { return $false }
 $acl = Get-Acl -LiteralPath $path
 $sidType = [Security.Principal.SecurityIdentifier]
-if ($admins -notcontains $acl.GetOwner($sidType).Value) { return $false }
+$owner = $acl.GetOwner($sidType).Value
+if ($admins -notcontains $owner) { return $false }
 foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
 $who = $rule.IdentityReference.Value
-if ($rule.AccessControlType -ne 'Allow' -or $who -eq 'S-1-3-0' -or $admins -contains $who) { continue }
+if ($rule.AccessControlType -ne 'Allow') { continue }
+if ($who -eq 'S-1-3-0' -or $admins -contains $who) { continue }
 if ([int]$rule.FileSystemRights -band 0x500D0156) { return $false }
 }
 return $true
 }
 foreach ($d in $dir, $stage) {
-if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d | Out-Null }
-if (-not (Test-Safe $d $true)) { Write-Host '置き場所が安全ではありません' -ForegroundColor Red; return }
+if (-not (Test-Path -LiteralPath $d)) {
+New-Item -ItemType Directory -Path $d | Out-Null
 }
-foreach ($name in $sha.Keys) { Copy-Item -LiteralPath "$src\$name" -Destination "$stage\$name" -Force }
+if (-not (Test-Safe $d $true)) {
+Write-Host '置き場所が安全ではありません' -ForegroundColor Red
+return
+}
+}
+foreach ($name in $sha.Keys) {
+Copy-Item -LiteralPath "$src\$name" -Destination "$stage\$name" -Force
+}
 foreach ($name in $sha.Keys) {
 $file = "$stage\$name"
-$ok = (Test-Safe $file $false) -and (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $sha[$name]
-if (-not $ok) { Write-Host '一致しません' -ForegroundColor Red; return }
+$hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+if (-not (Test-Safe $file $false) -or $hash -ne $sha[$name]) {
+Write-Host '一致しません' -ForegroundColor Red
+return
+}
 }
 $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-& $ps -NoProfile -ExecutionPolicy Bypass -File "$stage\Install-ContainerRecovery.ps1"
+$installer = "$stage\Install-ContainerRecovery.ps1"
+& $ps -NoProfile -ExecutionPolicy Bypass -File $installer
 }
